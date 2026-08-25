@@ -124,6 +124,30 @@ def test_model():
     out = m.generate(torch.tensor([[BOS]]), max_new_tokens=20)
     check("生成できる", out.shape[1] == 21)
 
+    # KVキャッシュを使っても、毎回全文脈を計算した場合と同じ結果になること
+    seq = torch.randint(3, VOCAB_SIZE, (1, 8))
+    past, pos, maxdiff = None, 0, 0.0
+    with torch.no_grad():
+        for _ in range(12):
+            ref, _ = m(seq)
+            if past is None:
+                cur, past = m(seq, pos_offset=0, use_cache=True)
+                pos = seq.shape[1]
+            else:
+                cur, past = m(seq[:, -1:], past=past, pos_offset=pos,
+                              use_cache=True)
+                pos += 1
+            maxdiff = max(maxdiff, (ref - cur).abs().max().item())
+            seq = torch.cat([seq, ref[:, -1, :].argmax(-1, keepdim=True)], 1)
+    check("KVキャッシュが全文脈計算と一致する", maxdiff < 1e-4, f"最大差={maxdiff:.1e}")
+
+    # 文脈長を超えてもキャッシュ作り直しで破綻しないこと
+    long = m.generate(torch.tensor([[BOS]]), max_new_tokens=cfg.block_size * 2,
+                      top_k=20)
+    check("文脈長を超えて生成できる",
+          long.shape[1] == cfg.block_size * 2 + 1
+          and bool((long < VOCAB_SIZE).all()))
+
 
 def test_steering():
     print("\n[ステアリング]")

@@ -43,18 +43,29 @@ class CausalSelfAttention(nn.Module):
         self.attn_dropout = cfg.dropout
         self.resid_drop = nn.Dropout(cfg.dropout)
 
-    def forward(self, x):
+    def forward(self, x, past=None, use_cache=False):
+        """
+        past: (k, v) これまでの鍵と値. 生成時に使い回して計算量を減らす.
+        """
         B, T, C = x.shape
         q, k, v = self.qkv(x).split(C, dim=2)
         # (B, n_head, T, head_dim) の形に並べ替える
         q = q.view(B, T, self.n_head, C // self.n_head).transpose(1, 2)
         k = k.view(B, T, self.n_head, C // self.n_head).transpose(1, 2)
         v = v.view(B, T, self.n_head, C // self.n_head).transpose(1, 2)
+
+        if past is not None:
+            k = torch.cat([past[0], k], dim=2)
+            v = torch.cat([past[1], v], dim=2)
+
+        # is_causal はクエリと鍵の長さが等しい前提のマスクを作る。
+        # キャッシュ利用時はクエリが1個で過去すべてを見てよいので使わない。
+        causal = past is None and T > 1
         y = F.scaled_dot_product_attention(
-            q, k, v, is_causal=True,
+            q, k, v, is_causal=causal,
             dropout_p=self.attn_dropout if self.training else 0.0)
         y = y.transpose(1, 2).contiguous().view(B, T, C)
-        return self.resid_drop(self.proj(y))
+        return self.resid_drop(self.proj(y)), ((k, v) if use_cache else None)
 
 
 class Block(nn.Module):
@@ -70,10 +81,11 @@ class Block(nn.Module):
             nn.Dropout(cfg.dropout),
         )
 
-    def forward(self, x):
-        x = x + self.attn(self.ln1(x))
+    def forward(self, x, past=None, use_cache=False):
+        a, kv = self.attn(self.ln1(x), past=past, use_cache=use_cache)
+        x = x + a
         x = x + self.mlp(self.ln2(x))
-        return x
+        return x, kv
 
 
 class GPT(nn.Module):
@@ -107,19 +119,27 @@ class GPT(nn.Module):
     def num_params(self) -> int:
         return sum(p.numel() for p in self.parameters())
 
-    def forward(self, idx, targets=None):
+    def forward(self, idx, targets=None, past=None, pos_offset=0,
+                use_cache=False):
         B, T = idx.shape
-        assert T <= self.cfg.block_size, f"文脈長 {T} > {self.cfg.block_size}"
-        pos = torch.arange(T, device=idx.device).unsqueeze(0)
+        assert pos_offset + T <= self.cfg.block_size, \
+            f"文脈長 {pos_offset + T} > {self.cfg.block_size}"
+        pos = torch.arange(pos_offset, pos_offset + T,
+                           device=idx.device).unsqueeze(0)
         x = self.drop(self.tok_emb(idx) + self.pos_emb(pos))
-        for blk in self.blocks:
-            x = blk(x)
+
+        caches = [] if use_cache else None
+        for i, blk in enumerate(self.blocks):
+            x, kv = blk(x, past=None if past is None else past[i],
+                        use_cache=use_cache)
+            if use_cache:
+                caches.append(kv)
         x = self.ln_f(x)
 
         if targets is None:
             # 生成時は最後の位置だけ計算すればよい
             logits = self.head(x[:, [-1], :])
-            return logits, None
+            return (logits, caches) if use_cache else (logits, None)
         logits = self.head(x)
         loss = F.cross_entropy(logits.view(-1, logits.size(-1)),
                                targets.reshape(-1), ignore_index=0)
@@ -137,9 +157,22 @@ class GPT(nn.Module):
             音楽理論による制約や盛り上がりの操作に使う。
         """
         self.eval()
+        block = self.cfg.block_size
+        keep = block // 2          # 作り直すときに残す文脈の長さ
+        past, pos = None, 0        # KVキャッシュと、その中のトークン数
+
         for step in range(max_new_tokens):
-            idx_cond = idx[:, -self.cfg.block_size:]
-            logits, _ = self(idx_cond)
+            if past is None or pos >= block:
+                # 初回、または文脈が埋まったとき: 直近だけ残して作り直す。
+                # 位置埋め込みが絶対位置なので、キャッシュをずらせないため。
+                ctx = idx[:, -keep:]
+                pos = ctx.shape[1]
+                logits, past = self(ctx, pos_offset=0, use_cache=True)
+            else:
+                # 通常は直前の1トークンだけ計算すればよい
+                logits, past = self(idx[:, -1:], past=past, pos_offset=pos,
+                                    use_cache=True)
+                pos += 1
             logits = logits[:, -1, :].float()
 
             if logit_fn is not None:
