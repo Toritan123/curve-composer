@@ -1,0 +1,62 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  selftest:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+
+      - name: Install dependencies (CPU-only torch)
+        run: |
+          python -m pip install --upgrade pip
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install "numpy<2" pretty_midi
+
+      - name: Self-test (synth, tokenizer, model, steering)
+        run: python tests/test_pipeline.py
+
+      - name: End-to-end smoke test (train briefly, then compose)
+        run: |
+          python - <<'PY'
+          # 小さなMIDIを作って、学習->生成->WAV まで一通り通す
+          import os, random, pretty_midi
+          os.makedirs("data/midi", exist_ok=True)
+          random.seed(0)
+          scale = [60, 62, 64, 65, 67, 69, 71, 72]
+          for k in range(12):
+              pm = pretty_midi.PrettyMIDI(initial_tempo=120)
+              inst = pretty_midi.Instrument(program=0)
+              t, prev = 0.0, random.choice(scale)
+              for _ in range(120):
+                  i = scale.index(prev)
+                  i = max(0, min(len(scale) - 1, i + random.choice([-2, -1, 0, 1, 2])))
+                  prev = scale[i]
+                  dur = random.choice([0.25, 0.5])
+                  inst.notes.append(pretty_midi.Note(80, prev, t, t + dur))
+                  t += dur
+              pm.instruments.append(inst)
+              pm.write(f"data/midi/s{k}.mid")
+          PY
+          python prepare_data.py
+          python train.py --iters 20 --eval_every 10 --eval_iters 2 \
+            --block_size 128 --batch_size 4 --accum 1 \
+            --n_layer 2 --n_head 2 --n_embd 64 --warmup 5
+          python generate.py --n 1 --bars 4 --key C --device cpu
+          python render.py output/gen_01.mid --mono
+          test -s output/gen_01.wav && echo "WAV written OK"
