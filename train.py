@@ -200,13 +200,15 @@ def main():
             eta = el / done * (args.iters - start_it - done)
             print(f"{it+1:6d} {tr_loss:8.4f} {vl:8.4f} {lr:9.2e} "
                   f"{el/60:7.1f}m {eta/60:7.1f}m")
-            torch.save({"model": model.state_dict(), "opt": opt.state_dict(),
-                        "cfg": cfg.to_dict(), "iter": it + 1, "best": best},
-                       CKPT_LAST)
+            # best を更新してから last.pt を書く。順序が逆だと再開時に
+            # 古い best を引き継ぎ、より悪い重みで model.pt を上書きしうる。
             if vl < best:
                 best = vl
                 torch.save({"model": model.state_dict(), "cfg": cfg.to_dict(),
                             "iter": it + 1, "val_loss": vl}, CKPT_BEST)
+            torch.save({"model": model.state_dict(), "opt": opt.state_dict(),
+                        "cfg": cfg.to_dict(), "iter": it + 1, "best": best},
+                       CKPT_LAST)
 
     print(f"\n[✓] 学習完了  最良 val loss = {best:.4f}  "
           f"(パープレキシティ {math.exp(best):.2f})")
