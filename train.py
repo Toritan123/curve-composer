@@ -121,11 +121,18 @@ def main():
 
     get_train = make_batch_sampler(train_data, args.block_size,
                                    args.batch_size, device, args.seed)
-    get_val = make_batch_sampler(val_data, args.block_size,
-                                 args.batch_size, device, args.seed + 1)
 
     @torch.no_grad()
     def evaluate():
+        """
+        検証lossを測る.
+
+        サンプラを毎回同じ種で作り直し、常に「同じ区間」で測る。
+        こうしないと評価のたびに違う箇所を見ることになり、
+        値が上下して最良チェックポイントの選択が運任せになる。
+        """
+        get_val = make_batch_sampler(val_data, args.block_size,
+                                     args.batch_size, device, args.seed + 1)
         model.eval()
         tot = 0.0
         for _ in range(args.eval_iters):
