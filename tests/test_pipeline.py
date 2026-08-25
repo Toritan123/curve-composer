@@ -154,6 +154,45 @@ def test_steering():
     check("小節数を数えている", st2.bar == 2, f"bar={st2.bar}")
 
 
+def test_batching_on_device():
+    """
+    学習バッチがアクセラレータ上で壊れないことを確認する.
+
+    実際にあった事故: 非連続なnumpyビューから作ったテンソルを
+    .to("mps") するとGPU側で中身が壊れ、xに答えyが混入していた。
+    結果、モデルは入力をコピーするだけで100%正解でき、lossは下がるのに
+    まったく作曲できない、という状態に3時間半気づけなかった。
+    CPUだけで検査すると再現しないため、必ず実デバイス上で確認する。
+    """
+    print("\n[バッチ生成]")
+    from train import assert_batch_is_sane, make_batch_sampler
+
+    devices = ["cpu"]
+    if torch.backends.mps.is_available():
+        devices.append("mps")
+    if torch.cuda.is_available():
+        devices.append("cuda")
+
+    data = np.random.randint(1, VOCAB_SIZE, size=20000).astype(np.int16)
+    ref = None
+    for dev in devices:
+        get = make_batch_sampler(data, 128, 4, dev, seed=0)
+        x, y = get()
+        try:
+            assert_batch_is_sane(x, y, VOCAB_SIZE)
+            ok, why = True, ""
+        except RuntimeError as e:
+            ok, why = False, str(e)
+        check(f"{dev}: バッチが壊れていない", ok, why)
+        check(f"{dev}: 全トークンが語彙内",
+              bool(((x >= 1) & (x < VOCAB_SIZE)).all()))
+        cpu_x = x.cpu()
+        if ref is None:
+            ref = cpu_x
+        else:
+            check(f"{dev}: CPUと同じ内容が転送される", torch.equal(ref, cpu_x))
+
+
 def main():
     print("=" * 56)
     print("midi-music-ai セルフテスト")
@@ -162,6 +201,7 @@ def main():
     test_tokenizer()
     test_model()
     test_steering()
+    test_batching_on_device()
     print("\n" + "=" * 56)
     print(f"結果: {len(PASS)} 成功 / {len(FAIL)} 失敗")
     if FAIL:

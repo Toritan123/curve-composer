@@ -44,11 +44,35 @@ def make_batch_sampler(data: np.ndarray, block_size: int, batch_size: int,
         # 窓をまとめて取り出す (行ごとに開始位置が違う)
         offs = ix[:, None] + np.arange(block_size + 1)[None, :]
         chunk = data[offs].astype(np.int64)
-        x = torch.from_numpy(chunk[:, :-1]).to(device, non_blocking=True)
-        y = torch.from_numpy(chunk[:, 1:]).to(device, non_blocking=True)
-        return x, y
+        # ascontiguousarray は必須。chunk[:, :-1] は非連続なビューであり、
+        # そのまま torch.from_numpy(...).to("mps") するとGPU転送で
+        # 中身が壊れる (実測で83%のトークンが別の値になった)。
+        # 壊れ方が「xにyが混入する」形になるため、モデルは入力をコピー
+        # するだけで正解でき、lossだけが下がって学習が成立しない。
+        x = torch.from_numpy(np.ascontiguousarray(chunk[:, :-1]))
+        y = torch.from_numpy(np.ascontiguousarray(chunk[:, 1:]))
+        return x.to(device), y.to(device)
 
     return sample
+
+
+def assert_batch_is_sane(x, y, vocab_size: int):
+    """
+    バッチが壊れていないことを実際のデバイス上で確認する.
+
+    非連続テンソルのGPU転送で中身が壊れる事故を早期に検出するための検査。
+    学習開始前に一度だけ実行する。
+    """
+    bad = ((x < 0) | (x >= vocab_size)).sum().item()
+    if bad:
+        raise RuntimeError(f"入力に語彙範囲外のトークンが {bad} 個あります")
+    # 次トークン予測なので、xを1つずらしたものがyと一致するはず
+    if not torch.equal(x[:, 1:], y[:, :-1]):
+        raise RuntimeError(
+            "x と y がずれていません。データ転送でテンソルが壊れています "
+            "(非連続メモリをGPUへ送っていないか確認してください)")
+    if torch.equal(x, y):
+        raise RuntimeError("x と y が同一です。これでは入力をコピーするだけで正解できます")
 
 
 def lr_at(it, warmup, total, lr, min_lr):
@@ -121,6 +145,12 @@ def main():
 
     get_train = make_batch_sampler(train_data, args.block_size,
                                    args.batch_size, device, args.seed)
+
+    # 実デバイス上でバッチが壊れていないか確認してから学習に入る
+    _x, _y = get_train()
+    assert_batch_is_sane(_x, _y, meta["vocab_size"])
+    print(f"バッチ検査OK ({device} 上で x/y の整合を確認)")
+    del _x, _y
 
     @torch.no_grad()
     def evaluate():
