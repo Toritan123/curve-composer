@@ -1,0 +1,180 @@
+"""
+GPTを学習する.
+
+使い方:
+    ./.venv/bin/python train.py                    # 既定設定
+    ./.venv/bin/python train.py --iters 12000      # 長めに学習
+    ./.venv/bin/python train.py --resume           # 続きから
+
+出力:
+    checkpoints/model.pt       … 検証lossが最良の重み
+    checkpoints/last.pt        … 直近の重み (再開用)
+"""
+import argparse
+import json
+import math
+import os
+import time
+
+import numpy as np
+import torch
+
+from src.model import GPT, GPTConfig
+
+CKPT_BEST = "checkpoints/model.pt"
+CKPT_LAST = "checkpoints/last.pt"
+
+
+def get_device():
+    if torch.backends.mps.is_available():
+        return "mps"
+    if torch.cuda.is_available():
+        return "cuda"
+    return "cpu"
+
+
+def make_batch_sampler(data: np.ndarray, block_size: int, batch_size: int,
+                       device: str, seed: int = 0):
+    """学習データからランダムな窓を切り出すサンプラを作る."""
+    rng = np.random.default_rng(seed)
+    n = len(data) - block_size - 1
+
+    def sample():
+        ix = rng.integers(0, n, size=batch_size)
+        # 窓をまとめて取り出す (行ごとに開始位置が違う)
+        offs = ix[:, None] + np.arange(block_size + 1)[None, :]
+        chunk = data[offs].astype(np.int64)
+        x = torch.from_numpy(chunk[:, :-1]).to(device, non_blocking=True)
+        y = torch.from_numpy(chunk[:, 1:]).to(device, non_blocking=True)
+        return x, y
+
+    return sample
+
+
+def lr_at(it, warmup, total, lr, min_lr):
+    """ウォームアップ後にコサインで減衰させる学習率."""
+    if it < warmup:
+        return lr * (it + 1) / warmup
+    if it > total:
+        return min_lr
+    r = (it - warmup) / max(1, total - warmup)
+    return min_lr + 0.5 * (1 + math.cos(math.pi * r)) * (lr - min_lr)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--iters", type=int, default=8000)
+    ap.add_argument("--batch_size", type=int, default=8)
+    ap.add_argument("--accum", type=int, default=2, help="勾配の蓄積回数")
+    ap.add_argument("--block_size", type=int, default=512)
+    ap.add_argument("--n_layer", type=int, default=6)
+    ap.add_argument("--n_head", type=int, default=8)
+    ap.add_argument("--n_embd", type=int, default=384)
+    ap.add_argument("--dropout", type=float, default=0.1)
+    ap.add_argument("--lr", type=float, default=6e-4)
+    ap.add_argument("--min_lr", type=float, default=6e-5)
+    ap.add_argument("--warmup", type=int, default=200)
+    ap.add_argument("--weight_decay", type=float, default=0.1)
+    ap.add_argument("--eval_every", type=int, default=250)
+    ap.add_argument("--eval_iters", type=int, default=40)
+    ap.add_argument("--resume", action="store_true")
+    ap.add_argument("--seed", type=int, default=1337)
+    args = ap.parse_args()
+
+    if not os.path.exists("data/train.npy"):
+        print("[!] data/train.npy がありません。先に prepare_data.py を実行してください。")
+        return
+
+    torch.manual_seed(args.seed)
+    train_data = np.load("data/train.npy")
+    val_data = np.load("data/val.npy")
+    meta = json.load(open("data/meta.json"))
+    device = get_device()
+
+    print(f"device={device}  学習{train_data.size:,}トークン "
+          f"検証{val_data.size:,}トークン  語彙{meta['vocab_size']}")
+
+    cfg = GPTConfig(vocab_size=meta["vocab_size"], block_size=args.block_size,
+                    n_layer=args.n_layer, n_head=args.n_head,
+                    n_embd=args.n_embd, dropout=args.dropout)
+    model = GPT(cfg).to(device)
+    print(f"モデル: {model.num_params()/1e6:.2f}M パラメータ "
+          f"({cfg.n_layer}層 {cfg.n_embd}次元 文脈{cfg.block_size})")
+
+    # LayerNorm やバイアスには weight decay をかけない
+    decay, no_decay = [], []
+    for n, p in model.named_parameters():
+        (decay if p.dim() >= 2 else no_decay).append(p)
+    opt = torch.optim.AdamW(
+        [{"params": decay, "weight_decay": args.weight_decay},
+         {"params": no_decay, "weight_decay": 0.0}],
+        lr=args.lr, betas=(0.9, 0.95), eps=1e-8)
+
+    start_it, best = 0, float("inf")
+    if args.resume and os.path.exists(CKPT_LAST):
+        ck = torch.load(CKPT_LAST, map_location=device)
+        model.load_state_dict(ck["model"])
+        opt.load_state_dict(ck["opt"])
+        start_it = ck.get("iter", 0)
+        best = ck.get("best", float("inf"))
+        print(f"[i] {start_it} 反復目から再開 (best val {best:.4f})")
+
+    get_train = make_batch_sampler(train_data, args.block_size,
+                                   args.batch_size, device, args.seed)
+    get_val = make_batch_sampler(val_data, args.block_size,
+                                 args.batch_size, device, args.seed + 1)
+
+    @torch.no_grad()
+    def evaluate():
+        model.eval()
+        tot = 0.0
+        for _ in range(args.eval_iters):
+            x, y = get_val()
+            _, loss = model(x, y)
+            tot += loss.item()
+        model.train()
+        return tot / args.eval_iters
+
+    os.makedirs("checkpoints", exist_ok=True)
+    model.train()
+    t0 = time.time()
+    print(f"\n{'iter':>6} {'train':>8} {'val':>8} {'lr':>9} {'経過':>8} {'残り':>8}")
+    print("-" * 52)
+
+    for it in range(start_it, args.iters):
+        lr = lr_at(it, args.warmup, args.iters, args.lr, args.min_lr)
+        for g in opt.param_groups:
+            g["lr"] = lr
+
+        opt.zero_grad(set_to_none=True)
+        tr_loss = 0.0
+        for _ in range(args.accum):
+            x, y = get_train()
+            _, loss = model(x, y)
+            (loss / args.accum).backward()
+            tr_loss += loss.item() / args.accum
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        opt.step()
+
+        if (it + 1) % args.eval_every == 0 or it == args.iters - 1:
+            vl = evaluate()
+            el = time.time() - t0
+            done = it + 1 - start_it
+            eta = el / done * (args.iters - start_it - done)
+            print(f"{it+1:6d} {tr_loss:8.4f} {vl:8.4f} {lr:9.2e} "
+                  f"{el/60:7.1f}m {eta/60:7.1f}m")
+            torch.save({"model": model.state_dict(), "opt": opt.state_dict(),
+                        "cfg": cfg.to_dict(), "iter": it + 1, "best": best},
+                       CKPT_LAST)
+            if vl < best:
+                best = vl
+                torch.save({"model": model.state_dict(), "cfg": cfg.to_dict(),
+                            "iter": it + 1, "val_loss": vl}, CKPT_BEST)
+
+    print(f"\n[✓] 学習完了  最良 val loss = {best:.4f}  "
+          f"(パープレキシティ {math.exp(best):.2f})")
+    print(f"    保存: {CKPT_BEST}")
+
+
+if __name__ == "__main__":
+    main()

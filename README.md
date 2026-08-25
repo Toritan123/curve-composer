@@ -1,0 +1,322 @@
+# CurveComposer
+
+**You draw the shape of the music. A small GPT fills in the notes.**
+
+A from-scratch symbolic music generator that trains on an 8GB MacBook and turns
+MIDI into audio with **no soundfont, no fluidsynth, no external audio library** —
+just NumPy.
+
+```bash
+# "Start quiet, peak in the middle, settle at the end" — in A minor
+python generate.py --key A --minor --curve arch --bars 32
+# -> output/gen_01.mid  +  output/gen_01.wav
+```
+
+*(日本語の説明は[下半分](#日本語)にあります)*
+
+---
+
+## Why another music model?
+
+Most small music models have two failure modes: the harmony drifts out of key,
+and nothing ever *develops* — no repetition, no build, no arc. Retraining a
+bigger model is the usual answer, and it needs hardware most people don't have.
+
+CurveComposer fixes both **at decoding time**, on a model small enough to train
+at home:
+
+### 1. You compose the arc, not just press "generate"
+
+Give it a **tension curve** and the piece follows it — note density, register,
+and dynamics all track the curve, bar by bar.
+
+```bash
+python generate.py --curve arch            # rise then fall
+python generate.py --curve build           # slow burn to a finish
+python generate.py --curve 0.1,0.9,0.2,1.0 # draw your own shape
+```
+
+This works because the model is trained to emit **control tokens**
+(key / mode / density / register) every 8 bars — and at generation time the
+sampler **overwrites those tokens with the values your curve asks for**. The
+model still decides the notes; the curve decides the shape.
+
+### 2. Music theory as a decoding constraint
+
+Notes outside the chosen key get their probability suppressed — fully banned at
+`--scale 1.0`, or softly penalized so chromatic passing tones still slip
+through. The constraint **relaxes automatically as tension rises**, so climaxes
+are allowed to get spicy.
+
+### 3. Structure by self-similarity
+
+Notes that appeared *on the same beat N bars ago* get a bonus, which nudges the
+model into repeating and varying its own material instead of wandering.
+
+### 4. It makes sound by itself
+
+`render.py` synthesizes audio directly: additive synthesis with per-harmonic
+decay, string inharmonicity, key-strike noise, ADSR, and FFT convolution reverb.
+Seven timbres, stereo, 44.1kHz. **Zero audio dependencies.**
+
+```bash
+python render.py mysong.mid --timbre strings --reverb 0.4
+```
+
+---
+
+## Quickstart
+
+Requires Python 3.10–3.12 (PyTorch does not yet support 3.13+).
+
+```bash
+git clone https://github.com/Toritan123/curve-composer.git
+cd curve-composer
+python3.11 -m venv .venv
+./.venv/bin/pip install -r requirements.txt
+
+./.venv/bin/python download_data.py      # POP909: 909 pop piano arrangements
+./.venv/bin/python prepare_data.py       # MIDI -> tokens (~15s)
+./.venv/bin/python train.py              # ~3h on an M1; checkpoints along the way
+./.venv/bin/python generate.py --n 3     # writes .mid and .wav
+```
+
+No GPU required. Training uses Apple MPS when available; generation defaults to
+CPU because per-step GPU synchronization makes MPS slower for a model this size.
+
+Don't want to train? Grab `model.pt` from
+[Releases](../../releases) and drop it in `checkpoints/`.
+
+---
+
+## How it works
+
+### Representation
+
+Music becomes a token sequence that keeps bars and beats explicit, so the model
+never has to count time on its own (a REMI-style encoding):
+
+```
+BOS KEY_6 MODE_maj DENS_2 REG_2       <- control tokens, re-emitted every 8 bars
+BAR POS_0 PITCH_75 DUR_2 VEL_7
+        PITCH_47 DUR_6 VEL_4          <- same POS = a chord
+    POS_4 PITCH_73 DUR_1 VEL_7
+BAR ...
+EOS
+```
+
+Two details that mattered more than expected:
+
+- **Time signatures in the wild are garbage.** In POP909, 65 of 120 sampled
+  files claim 1/4. Downbeat metadata is ignored entirely; bars are a fixed 16
+  steps derived from the beat grid, and the **bar line is phase-aligned to
+  wherever note onsets actually cluster.**
+- **Tempo gets detected at half or double speed.** Beat spacing is normalized
+  into a sane range, which moved the dataset's median from ~64 BPM to a correct
+  128 BPM — recovering real 16th-note resolution.
+
+Round-trip (MIDI → tokens → MIDI) preserves every note and reproduces duration
+within ~1%.
+
+### Model
+
+A standard decoder-only Transformer — 6 layers, 8 heads, 384 dims, 512 context,
+**10.9M parameters**, weight-tied embeddings, `scaled_dot_product_attention`.
+Nothing exotic; the interesting part is what happens during decoding.
+
+### Steering
+
+`GPT.generate()` takes a `logit_fn` hook that rewrites the distribution at every
+step. `src/steering.py` implements the three interventions above through it, so
+**all control is inference-time — no retraining, no fine-tuning, no LoRA.**
+
+---
+
+## Does it actually work?
+
+`evaluate.py` generates pieces under each setting and measures them:
+
+<!--RESULTS-->
+
+---
+
+## Command reference
+
+| Script | What it does |
+|---|---|
+| `download_data.py` | Fetch POP909 (default) or MAESTRO |
+| `prepare_data.py` | MIDI → token arrays, split by song |
+| `train.py` | Train the model (`--resume` supported) |
+| `generate.py` | Compose → `.mid` + `.wav` |
+| `render.py` | Any MIDI → WAV |
+| `evaluate.py` | Measure the steering effects |
+| `tests/test_pipeline.py` | Self-test, no pytest needed |
+
+Useful `generate.py` flags:
+
+| Flag | Meaning |
+|---|---|
+| `--key C --minor` | Key and mode (random key if omitted) |
+| `--curve` | `flat rise fall arch valley wave build song`, or `0.2,0.9,0.4` |
+| `--scale` | Key strictness. `0`=off, `1`=out-of-key notes banned |
+| `--structure` | Motif repetition strength |
+| `--bars`, `--bpm` | Length and tempo |
+| `--timbre` | `piano epiano pluck bell strings organ pad` |
+| `--density`, `--register` | Pin these instead of following the curve |
+
+---
+
+## Honest limitations
+
+- **It writes phrases, not songs.** 32 bars of coherent material is realistic;
+  it has no notion of verse/chorus form beyond what the curve imposes.
+- **Piano-shaped output.** All tracks are flattened into one instrument stream,
+  so it arranges like a pianist, not a band.
+- **Trained on 909 songs.** That is small. Expect pop-adjacent idioms and
+  occasional cliché.
+- **The synthesizer is a synthesizer**, not a sampled piano. It sounds clean and
+  playable, not like a Steinway.
+- **Nothing here is a research contribution.** Constrained decoding, REMI
+  tokenization, and control tokens all exist in the literature. What's uncommon
+  is the *combination* — curve-driven rewriting of the model's own control
+  tokens, plus a self-contained renderer, in a repo you can train overnight on a
+  laptop.
+
+## Data and license
+
+Code is MIT. **No music data ships in this repo.** `download_data.py` fetches
+POP909 from its authors, under their terms — review them before use, and note
+that any model you train inherits those terms.
+
+---
+
+<a name="日本語"></a>
+
+# 日本語
+
+**曲の「形」を指定すると、小さなGPTが音符で埋める作曲AI。**
+
+MIDIを学習して作曲し、**サウンドフォントもfluidsynthも使わず**NumPyだけで
+音声(WAV)まで書き出します。8GBのM1 Macで学習からWAV生成まで完結します。
+
+```bash
+# 「静かに始まり、中盤で最高潮、最後に鎮まる」構成をAマイナーで
+python generate.py --key A --minor --curve arch --bars 32
+```
+
+## 何が違うのか
+
+小さな音楽モデルには決まった弱点が2つあります。**調が濁る**ことと、
+**曲が展開しない**(繰り返しも盛り上がりもなく、だらだら続く)ことです。
+普通は「もっと大きいモデルで学習し直す」で解決しますが、そのハードは
+たいていの人が持っていません。
+
+本プロジェクトは、この2つを**生成の瞬間の介入**で解決します。学習し直しは不要です。
+
+### 1. 盛り上がりの設計図を渡せる
+
+**緊張度カーブ**を与えると、音の密度・音域・強さが小節ごとにその形をなぞります。
+
+```bash
+python generate.py --curve arch             # 山なり
+python generate.py --curve build            # 終盤で一気に
+python generate.py --curve 0.1,0.9,0.2,1.0  # 自分で形を描く
+```
+
+仕組み: モデルは**8小節ごとに制御トークン**(調・旋法・密度・音域)を出すよう
+学習されています。生成時にその出力を**カーブが指す値へ書き換える**ため、
+音符はモデルが選び、構成はこちらが決められます。
+
+### 2. 音楽理論を「デコード時の制約」として使う
+
+指定した調から外れた音の確率を下げます。`--scale 1.0` で完全禁止、
+中間値なら経過音として時々鳴ります。**緊張が高い場面では自動的に制約が緩み**、
+クライマックスでは適度に濁ることを許します。
+
+### 3. 自己相似で構造を作る
+
+**N小節前の同じ拍**で鳴っていた音にボーナスを与え、主題の反復と変奏を促します。
+
+### 4. 単体で音が出る
+
+`render.py` が加算合成で音を作ります。倍音ごとの減衰、弦の硬さ(インハーモニシティ)、
+打鍵ノイズ、ADSR、FFT畳み込みリバーブ。音色7種・ステレオ・44.1kHz、**音声系の依存ゼロ**。
+
+## 使い方
+
+Python 3.10〜3.12 が必要です(PyTorchが3.13+に未対応のため)。
+
+```bash
+python3.11 -m venv .venv
+./.venv/bin/pip install -r requirements.txt
+
+./.venv/bin/python download_data.py    # POP909 (909曲)
+./.venv/bin/python prepare_data.py     # MIDI -> トークン (約15秒)
+./.venv/bin/python train.py            # M1で約3時間 (途中も保存される)
+./.venv/bin/python generate.py --n 3   # .mid と .wav を出力
+```
+
+学習済みモデルは [Releases](../../releases) から入手して
+`checkpoints/` に置けば、学習を飛ばせます。
+
+## 仕組み
+
+### 表現方法
+
+小節と拍位置を明示的に持たせ、モデルが時間を数えなくて済むようにします(REMI方式)。
+
+```
+BOS KEY_6 MODE_maj DENS_2 REG_2       <- 制御トークン (8小節ごとに再出力)
+BAR POS_0 PITCH_75 DUR_2 VEL_7
+        PITCH_47 DUR_6 VEL_4          <- 同じPOSが続く = 和音
+    POS_4 PITCH_73 DUR_1 VEL_7
+BAR ...
+EOS
+```
+
+実装して初めて分かった、効果の大きかった2点:
+
+- **実データの拍子記号は当てにならない**。POP909では調べた120曲中65曲が
+  「1/4拍子」と申告していました。小節線の情報は使わず、拍グリッドから
+  16グリッド固定とし、**音の出だしが実際に集まる位置へ小節線を合わせています**。
+- **テンポは半分/倍で検出されることがある**。拍間隔を常識的な範囲へ正規化した結果、
+  データセットのBPM中央値が約64から正しい128になり、16分音符の解像度を回復しました。
+
+MIDI→トークン→MIDIの往復で音は1つも失われず、曲の長さも1%程度の誤差で戻ります。
+
+### モデル
+
+普通のデコーダ専用Transformerです。6層・8ヘッド・384次元・文脈512、
+**10.9Mパラメータ**、埋め込み重み共有。特殊なことはしていません。
+面白いのは生成時の介入の方です。
+
+### ステアリング
+
+`GPT.generate()` に `logit_fn` フックを渡すと、各ステップの確率分布を書き換えられます。
+上記3つの介入は `src/steering.py` にこの形で実装されており、
+**すべて生成時のみ。再学習もファインチューニングも不要です。**
+
+## 効果の測定
+
+`evaluate.py` が設定ごとに複数曲を生成し、客観指標で比較します。
+
+<!--RESULTS-JA-->
+
+## 正直な限界
+
+- **作れるのは「曲」ではなく「フレーズ」**。32小節程度が現実的で、
+  カーブが与える以上のAメロ/サビ構造は持ちません。
+- **ピアノ的な出力**。全パートを1つの流れに統合しているため、
+  バンド編成ではなくピアニストのような書き方になります。
+- **学習は909曲のみ**。決して多くはなく、ポップス寄りの手癖が出ます。
+- **シンセはシンセ**です。生ピアノのサンプリング音源ではありません。
+- **研究上の新規性を主張するものではありません**。制約付きデコード、REMI、
+  制御トークンはいずれも既存技術です。珍しいのは**組み合わせ**
+  (カーブによる制御トークンの書き換え + 自己完結した音声合成)と、
+  ノートPCで一晩あれば再現できることです。
+
+## データとライセンス
+
+コードはMITです。**このリポジトリに音楽データは含まれません。**
+`download_data.py` が配布元からPOP909を取得します。利用前に配布元の規約を
+必ず確認してください。学習したモデルもその規約の影響を受けます。

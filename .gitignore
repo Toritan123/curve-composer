@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+
+# 学習データ (再ダウンロード・再生成できるので置かない)
+data/midi/
+data/raw/
+data/*.npy
+data/meta.json
+
+# 学習成果物 (大きいのでリリースに添付する)
+checkpoints/*.pt
+
+# 生成物
+output/
+*.wav
+!examples/*.wav
+
+# OS
+.DS_Store

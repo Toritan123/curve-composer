@@ -1,0 +1,175 @@
+"""
+パイプライン全体の自己テスト (pytest不要).
+
+    ./.venv/bin/python tests/test_pipeline.py
+"""
+import os
+import sys
+import tempfile
+
+import numpy as np
+import torch
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from src.model import GPT, GPTConfig                                  # noqa: E402
+from src.steering import MusicSteerer, make_curve                     # noqa: E402
+from src.synth import SR, TIMBRES, render_note, render_notes, write_wav  # noqa: E402
+from src.tokenizer import (                                           # noqa: E402
+    BAR_ID, BAR_STEPS, BOS, EOS, ID2TOK, KEY_IDS, PITCH_IDS, VOCAB_SIZE,
+    decode_tokens, encode_midi, estimate_key, scale_pitch_classes,
+)
+
+PASS, FAIL = [], []
+
+
+def check(name, cond, detail=""):
+    (PASS if cond else FAIL).append(name)
+    print(f"  {'✓' if cond else '✗'} {name}{('  ' + detail) if detail else ''}")
+
+
+def _make_midi(path, pitches=(60, 62, 64, 65, 67), bpm=120):
+    import pretty_midi
+    pm = pretty_midi.PrettyMIDI(initial_tempo=bpm)
+    inst = pretty_midi.Instrument(program=0)
+    t = 0.0
+    for _ in range(8):
+        for p in pitches:
+            inst.notes.append(pretty_midi.Note(80, int(p), t, t + 0.25))
+            t += 0.25
+    pm.instruments.append(inst)
+    pm.write(path)
+    return path
+
+
+def test_synth():
+    print("\n[シンセ]")
+    for name in ("piano", "strings", "organ"):
+        w = render_note(69, 0.6, 100, TIMBRES[name])
+        spec = np.abs(np.fft.rfft(w))
+        peak = np.fft.rfftfreq(len(w), 1 / SR)[np.argmax(spec)]
+        check(f"{name}: A4の基音が440Hz付近", abs(peak - 440) < 8,
+              f"{peak:.1f}Hz")
+        check(f"{name}: 無音でない", float(np.abs(w).max()) > 0.01)
+        check(f"{name}: 発散していない", np.all(np.isfinite(w)))
+
+    audio = render_notes([(0.0, 0.5, 60, 90), (0.5, 1.0, 64, 90)])
+    check("ステレオ2chで返る", audio.ndim == 2 and audio.shape[1] == 2)
+    check("クリップしない", float(np.abs(audio).max()) <= 1.0,
+          f"peak={np.abs(audio).max():.3f}")
+    with tempfile.TemporaryDirectory() as d:
+        p = write_wav(os.path.join(d, "a.wav"), audio)
+        check("WAVが書ける", os.path.getsize(p) > 1000)
+        import wave
+        with wave.open(p) as w:
+            check("WAVヘッダが正しい",
+                  w.getnchannels() == 2 and w.getsampwidth() == 2
+                  and w.getframerate() == SR)
+
+
+def test_tokenizer():
+    print("\n[トークナイザ]")
+    check("語彙IDが連番", sorted(ID2TOK) == list(range(VOCAB_SIZE)),
+          f"vocab={VOCAB_SIZE}")
+    k, m = estimate_key([60, 62, 64, 65, 67, 69, 71] * 4)
+    check("Cメジャーを推定できる", k == 0 and not m)
+    k2, m2 = estimate_key([69, 71, 72, 74, 76, 77, 79] * 4)
+    check("Aマイナーを推定できる", (k2, m2) in ((9, True), (0, False)),
+          f"-> key={k2} minor={m2}")
+    pcs = scale_pitch_classes(0, False)
+    check("Cメジャースケールが正しい", pcs == {0, 2, 4, 5, 7, 9, 11})
+
+    with tempfile.TemporaryDirectory() as d:
+        src = _make_midi(os.path.join(d, "in.mid"))
+        ids = encode_midi(src)
+        check("MIDIをトークン化できる", len(ids) > 32, f"{len(ids)}トークン")
+        check("BOSで始まりEOSで終わる", ids[0] == BOS and ids[-1] == EOS)
+        check("制御トークンが入る", ids[1] in KEY_IDS)
+        out = decode_tokens(ids, os.path.join(d, "out.mid"), bpm=120)
+        check("MIDIに戻せる", out is not None and os.path.exists(out))
+        import pretty_midi
+        a = pretty_midi.PrettyMIDI(src)
+        b = pretty_midi.PrettyMIDI(out)
+        na = len([n for i in a.instruments for n in i.notes])
+        nb = len([n for i in b.instruments for n in i.notes])
+        check("往復で音数がほぼ保たれる", abs(na - nb) <= max(2, na * 0.05),
+              f"{na} -> {nb}")
+        pa = sorted({n.pitch for i in a.instruments for n in i.notes})
+        pb = sorted({n.pitch for i in b.instruments for n in i.notes})
+        check("音高集合が一致する", pa == pb)
+
+
+def test_model():
+    print("\n[モデル]")
+    cfg = GPTConfig(vocab_size=VOCAB_SIZE, block_size=64, n_layer=2,
+                    n_head=2, n_embd=64, dropout=0.0)
+    m = GPT(cfg)
+    x = torch.randint(3, VOCAB_SIZE, (2, 32))
+    logits, loss = m(x, x)
+    check("順伝播の形が正しい", logits.shape == (2, 32, VOCAB_SIZE))
+    check("lossが有限", torch.isfinite(loss).item())
+    check("重み共有されている", m.head.weight is m.tok_emb.weight)
+
+    # 未来を見ていないか: 後ろのトークンを変えても前の予測は変わらない
+    a = torch.randint(3, VOCAB_SIZE, (1, 16))
+    b = a.clone()
+    b[0, -1] = (b[0, -1] + 1) % VOCAB_SIZE
+    m.eval()
+    with torch.no_grad():
+        la = m(a, a)[0][0, :-1]
+        lb = m(b, b)[0][0, :-1]
+    check("因果性が保たれている (未来を覗いていない)",
+          torch.allclose(la, lb, atol=1e-5))
+
+    out = m.generate(torch.tensor([[BOS]]), max_new_tokens=20)
+    check("生成できる", out.shape[1] == 21)
+
+
+def test_steering():
+    print("\n[ステアリング]")
+    c = make_curve("arch", 16)
+    check("archカーブは中央が最大", int(np.argmax(c)) in range(6, 10),
+          f"peak@{np.argmax(c)}/16")
+    check("カーブは0-1に収まる", c.min() >= 0 and c.max() <= 1)
+    c2 = make_curve("0.0,1.0", 10)
+    check("数値指定のカーブが補間される",
+          c2[0] < 0.01 and c2[-1] > 0.99)
+
+    # 調性の制約: Cメジャー指定でスケール外の音が禁止されるか
+    st = MusicSteerer(key=0, is_minor=False, scale_strength=1.0, total_bars=8)
+    logits = torch.zeros(1, VOCAB_SIZE)
+    out = st(logits, torch.tensor([[BOS]]), 0)
+    cs = out[0, PITCH_IDS[61]].item()   # C# = スケール外
+    c_ = out[0, PITCH_IDS[60]].item()   # C  = スケール内
+    check("スケール外の音が禁止される", cs == float("-inf") and np.isfinite(c_),
+          f"C#={cs} C={c_}")
+    kept = [i for i, kid in enumerate(KEY_IDS)
+            if np.isfinite(out[0, kid].item())]
+    check("KEYトークンが指定値に固定される", kept == [0], f"許可={kept}")
+
+    # 小節カウントが進むか
+    st2 = MusicSteerer(key=0, total_bars=8)
+    seq = torch.tensor([[BOS, BAR_ID, BAR_ID]])
+    st2(torch.zeros(1, VOCAB_SIZE), seq, 0)
+    check("小節数を数えている", st2.bar == 2, f"bar={st2.bar}")
+
+
+def main():
+    print("=" * 56)
+    print("midi-music-ai セルフテスト")
+    print("=" * 56)
+    test_synth()
+    test_tokenizer()
+    test_model()
+    test_steering()
+    print("\n" + "=" * 56)
+    print(f"結果: {len(PASS)} 成功 / {len(FAIL)} 失敗")
+    if FAIL:
+        for f in FAIL:
+            print(f"  ✗ {f}")
+        sys.exit(1)
+    print("すべて成功しました。")
+
+
+if __name__ == "__main__":
+    main()
