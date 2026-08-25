@@ -27,8 +27,8 @@ at home:
 
 ### 1. You compose the arc, not just press "generate"
 
-Give it a **tension curve** and the piece follows it — note density, register,
-and dynamics all track the curve, bar by bar.
+Give it a **tension curve** and the piece follows it: dynamics track the curve
+note by note, while note density and register step to it every 8 bars.
 
 ```bash
 python generate.py --curve arch            # rise then fall
@@ -215,7 +215,8 @@ python generate.py --key A --minor --curve arch --bars 32
 
 ### 1. 盛り上がりの設計図を渡せる
 
-**緊張度カーブ**を与えると、音の密度・音域・強さが小節ごとにその形をなぞります。
+**緊張度カーブ**を与えると、曲がその形をなぞります。強弱は音ごとに、
+音の密度と音域は制御トークンが出る8小節ごとに追従します。
 
 ```bash
 python generate.py --curve arch             # 山なり
