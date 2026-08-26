@@ -104,13 +104,14 @@ def metrics(ev, key, is_minor, curve, n_bars, period=4):
 
 
 def run_setting(model, device, name, n, bars, curve_name, scale, structure,
-                key, is_minor, temperature, top_k, seed):
+                key, is_minor, temperature, top_k, seed, dynamics=1.0):
     curve = make_curve(curve_name, bars)
     rows = []
     for i in range(n):
         torch.manual_seed(seed + i)
         st = MusicSteerer(key=key, is_minor=is_minor, scale_strength=scale,
                           tension=curve, total_bars=bars,
+                          vel_strength=dynamics, density_strength=dynamics,
                           structure_strength=structure, structure_period=4,
                           device=device)
         t0 = float(curve[0])
@@ -118,9 +119,17 @@ def run_setting(model, device, name, n, bars, curve_name, scale, structure,
                   DENS_IDS[tension_to_density(t0)],
                   REG_IDS[tension_to_register(t0)]]
         idx = torch.tensor([prompt], dtype=torch.long, device=device)
-        out = model.generate(idx, max_new_tokens=bars * 90 + 200,
+        seen = {"bars": 0}
+
+        def stop(tok, step, _s=seen):
+            if tok == BAR_ID:
+                _s["bars"] += 1
+                return _s["bars"] > bars
+            return False
+
+        out = model.generate(idx, max_new_tokens=bars * 220 + 400,
                              temperature=temperature, top_k=top_k,
-                             eos_id=EOS, logit_fn=st)
+                             eos_id=EOS, logit_fn=st, callback=stop)
         ids = out[0].tolist()
         m = metrics(parse_events(ids), key, is_minor, curve, bars)
         if m:
@@ -155,10 +164,14 @@ def main():
     print(f"各設定 {args.n} 曲 × {args.bars} 小節 で評価します\n")
 
     settings = [
-        ("素の生成 (制御なし)",       dict(curve_name="flat", scale=0.0, structure=0.0)),
-        ("+ 調性制約",                dict(curve_name="flat", scale=1.0, structure=0.0)),
-        ("+ 緊張度カーブ(arch)",      dict(curve_name="arch", scale=1.0, structure=0.0)),
-        ("+ 構造バイアス (全部入り)", dict(curve_name="arch", scale=1.0, structure=0.8)),
+        ("素の生成 (制御なし)",
+         dict(curve_name="arch", scale=0.0, structure=0.0, dynamics=0.0)),
+        ("+ 調性制約",
+         dict(curve_name="arch", scale=1.0, structure=0.0, dynamics=0.0)),
+        ("+ 緊張度カーブ",
+         dict(curve_name="arch", scale=1.0, structure=0.0, dynamics=1.0)),
+        ("+ 構造バイアス (全部入り)",
+         dict(curve_name="arch", scale=1.0, structure=0.8, dynamics=1.0)),
     ]
 
     results = []

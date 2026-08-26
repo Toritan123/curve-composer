@@ -155,6 +155,8 @@ class GPT(nn.Module):
         logit_fn(logits, generated_ids, step) -> logits
             生成の各ステップで確率を書き換えるフック。
             音楽理論による制約や盛り上がりの操作に使う。
+        callback(token_id, step) -> bool
+            生成したトークンを受け取る。True を返すとそこで打ち切る。
         """
         self.eval()
         block = self.cfg.block_size
@@ -208,8 +210,9 @@ class GPT(nn.Module):
                 nxt_id = int(nxt.item())
                 if observer is not None:
                     observer(nxt_id)
-                if callback is not None:
-                    callback(nxt_id, step)
+                # callback が True を返したら打ち切る
+                if callback is not None and callback(nxt_id, step):
+                    break
                 if eos_id is not None and nxt_id == eos_id:
                     break
         return idx

@@ -77,7 +77,7 @@ python3.11 -m venv .venv
 
 ./.venv/bin/python download_data.py      # POP909: 909 pop piano arrangements
 ./.venv/bin/python prepare_data.py       # MIDI -> tokens (~15s)
-./.venv/bin/python train.py              # ~3h on an M1; checkpoints along the way
+./.venv/bin/python train.py              # ~2.4h on an M1; checkpoints along the way
 ./.venv/bin/python generate.py --n 3     # writes .mid and .wav
 ```
 
@@ -86,6 +86,8 @@ CPU because per-step GPU synchronization makes MPS slower for a model this size.
 
 Don't want to train? Grab `model.pt` from
 [Releases](../../releases) and drop it in `checkpoints/`.
+
+Want to hear it first? [`examples/`](examples/) has generated MIDI and an MP3.
 
 ---
 
@@ -136,7 +138,31 @@ step. `src/steering.py` implements the three interventions above through it, so
 
 `evaluate.py` generates pieces under each setting and measures them:
 
-<!--RESULTS-->
+**The model**: 10.9M parameters, trained on POP909 (909 songs → 5.2M tokens) for
+2250 steps in about 2.4 hours on an M1 MacBook Air (8GB). Validation loss
+**1.4811**, perplexity 4.40, next-token accuracy 48.9%.
+
+**The steering**, measured over 5 pieces × 24 bars per setting, all in C major
+with the same `arch` curve:
+
+| Setting | Out-of-key notes | Self-similarity | Density ↔ curve | Dynamics ↔ curve |
+|---|---|---|---|---|
+| Unsteered | 29.9% | 0.47 | 0.05 | −0.11 |
+| + key constraint | **0.0%** | 0.43 | 0.22 | −0.01 |
+| + tension curve | 0.0% | 0.52 | 0.35 | **0.59** |
+| + structure bias (everything) | 0.0% | **0.84** | **0.48** | 0.50 |
+
+Each intervention moves the number it is supposed to move: the key constraint
+eliminates out-of-key notes, the curve turns dynamics from uncorrelated
+(−0.11) to clearly following the shape (0.59), and the structure bias nearly
+doubles self-similarity (0.47 → 0.84).
+
+Reproduce with `python evaluate.py --n 5 --bars 24 --seed 101`.
+
+**What the numbers don't say**: density tracks the curve at 0.48, not 0.9. The
+control tokens only appear every 8 bars, and biasing the bar-end token can only
+push so far before the music turns into a wall of notes. It shapes the arc; it
+does not dictate it.
 
 ---
 
@@ -160,6 +186,7 @@ Useful `generate.py` flags:
 | `--curve` | `flat rise fall arch valley wave build song`, or `0.2,0.9,0.4` |
 | `--scale` | Key strictness. `0`=off, `1`=out-of-key notes banned |
 | `--structure` | Motif repetition strength |
+| `--dynamics` | How hard the curve pushes density and dynamics (`0`=off) |
 | `--bars`, `--bpm` | Length and tempo |
 | `--timbre` | `piano epiano pluck bell strings organ pad` |
 | `--density`, `--register` | Pin these instead of following the curve |
@@ -253,12 +280,13 @@ python3.11 -m venv .venv
 
 ./.venv/bin/python download_data.py    # POP909 (909曲)
 ./.venv/bin/python prepare_data.py     # MIDI -> トークン (約15秒)
-./.venv/bin/python train.py            # M1で約3時間 (途中も保存される)
+./.venv/bin/python train.py            # M1で約2.4時間 (途中も保存される)
 ./.venv/bin/python generate.py --n 3   # .mid と .wav を出力
 ```
 
 学習済みモデルは [Releases](../../releases) から入手して
 `checkpoints/` に置けば、学習を飛ばせます。
+生成例は [`examples/`](examples/) にMIDIとMP3で置いてあります。
 
 ## 仕組み
 
@@ -301,7 +329,28 @@ MIDI→トークン→MIDIの往復で音は1つも失われず、曲の長さ�
 
 `evaluate.py` が設定ごとに複数曲を生成し、客観指標で比較します。
 
-<!--RESULTS-JA-->
+**モデル**: 10.9Mパラメータ。POP909(909曲 → 520万トークン)で2250ステップ、
+M1 MacBook Air(8GB)で約2.4時間。検証loss **1.4811**、パープレキシティ4.40、
+次トークン的中率48.9%。
+
+**ステアリングの効果**(各設定5曲×24小節、すべてCメジャー・同じ`arch`カーブ):
+
+| 設定 | 調外の音 | 自己相似度 | 密度↔カーブ | 強弱↔カーブ |
+|---|---|---|---|---|
+| 制御なし | 29.9% | 0.47 | 0.05 | −0.11 |
+| + 調性制約 | **0.0%** | 0.43 | 0.22 | −0.01 |
+| + 緊張度カーブ | 0.0% | 0.52 | 0.35 | **0.59** |
+| + 構造バイアス(全部) | 0.0% | **0.84** | **0.48** | 0.50 |
+
+それぞれの介入が、狙った数値だけを動かしています。調性制約は調外の音を消し、
+カーブは強弱を無相関(−0.11)から明確な追従(0.59)へ変え、構造バイアスは
+自己相似度をほぼ倍(0.47→0.84)にしています。
+
+再現方法: `python evaluate.py --n 5 --bars 24 --seed 101`
+
+**この数値が語らないこと**: 密度の追従は0.48であって0.9ではありません。制御トークンは
+8小節に1度しか現れず、小節を閉じるトークンへの介入も強めすぎると音の壁になります。
+カーブは曲の輪郭を整えますが、支配はしません。
 
 ## 正直な限界
 

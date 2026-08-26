@@ -17,6 +17,8 @@ checkpoints/*.pt
 # 生成物
 output/
 *.wav
+!examples/*.mp3
+!examples/*.mid
 !examples/*.wav
 
 # OS

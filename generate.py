@@ -143,11 +143,15 @@ def main():
         state = {"bars": 0}
 
         def on_token(tok, step, _s=state):
+            # 指定の小節数を書き終えたら、そこで生成を止める
             if tok == BAR_ID:
                 _s["bars"] += 1
+                return _s["bars"] > args.bars
+            return False
 
-        # 小節あたり平均70トークン程度 + 余裕
-        budget = int(args.bars * 90) + 200
+        # 上限は多めに取る (密度が高いと1小節あたりのトークン数が増えるため)。
+        # 実際には上の on_token が小節数に達した時点で打ち切る。
+        budget = int(args.bars * 220) + 400
         out = model.generate(
             idx, max_new_tokens=budget, temperature=args.temperature,
             top_k=args.top_k, top_p=args.top_p, eos_id=EOS,
