@@ -19,7 +19,8 @@ import numpy as np
 import torch
 
 from src.model import GPT, GPTConfig
-from src.steering import MusicSteerer, make_curve
+from src.steering import (MusicSteerer, make_curve, tension_to_density,
+                          tension_to_register)
 from src.tokenizer import (
     BAR_ID, BOS, DENS_IDS, EOS, ID2TOK, KEY_IDS, MODE_IDS, N_DENSITY,
     N_REGISTER, N_VEL_BINS, REG_IDS, scale_pitch_classes,
@@ -114,8 +115,8 @@ def run_setting(model, device, name, n, bars, curve_name, scale, structure,
                           device=device)
         t0 = float(curve[0])
         prompt = [BOS, KEY_IDS[key], MODE_IDS[1 if is_minor else 0],
-                  DENS_IDS[int(np.clip(round(t0 * (N_DENSITY - 1)), 0, N_DENSITY - 1))],
-                  REG_IDS[int(np.clip(round(0.5 + t0 * (N_REGISTER - 1.5)), 0, N_REGISTER - 1))]]
+                  DENS_IDS[tension_to_density(t0)],
+                  REG_IDS[tension_to_register(t0)]]
         idx = torch.tensor([prompt], dtype=torch.long, device=device)
         out = model.generate(idx, max_new_tokens=bars * 90 + 200,
                              temperature=temperature, top_k=top_k,

@@ -20,11 +20,12 @@ import numpy as np
 import torch
 
 from src.model import GPT, GPTConfig
-from src.steering import MusicSteerer, describe_key, make_curve, CURVE_SHAPES
+from src.steering import (MusicSteerer, describe_key, make_curve, CURVE_SHAPES,
+                          tension_to_density, tension_to_register)
 from src.synth import TIMBRES, midi_file_to_wav
 from src.tokenizer import (
     BAR_ID, BOS, DENS_IDS, EOS, KEY_IDS, MODE_IDS, N_DENSITY, N_REGISTER,
-    REG_IDS, decode_tokens, tokens_to_notes_summary,
+    PITCH_ID_MAX, PITCH_ID_MIN, REG_IDS, decode_tokens, tokens_to_notes_summary,
 )
 
 CKPT = "checkpoints/model.pt"
@@ -72,6 +73,8 @@ def main():
                    help=f"盛り上がりの形: {list(CURVE_SHAPES)} または 0.2,0.8,0.4")
     g.add_argument("--scale", type=float, default=0.85,
                    help="調性の厳しさ 0=自由 1=スケール外を完全禁止")
+    g.add_argument("--dynamics", type=float, default=1.0,
+                   help="カーブに合わせて音数と強弱を動かす強さ 0=なし")
     g.add_argument("--structure", type=float, default=0.6,
                    help="主題を反復させる強さ 0=なし")
     g.add_argument("--structure_period", type=int, default=4,
@@ -122,14 +125,15 @@ def main():
             key=key, is_minor=is_min, scale_strength=args.scale,
             tension=curve, total_bars=args.bars,
             density=args.density, register=args.register,
+            vel_strength=args.dynamics, density_strength=args.dynamics,
             structure_strength=args.structure,
             structure_period=args.structure_period,
             device=device)
 
         # プロンプト: 開始 + 制御トークン (最初の緊張度に対応する値)
         t0 = float(curve[0])
-        d0 = args.density if args.density is not None else int(round(t0 * (N_DENSITY - 1)))
-        r0 = args.register if args.register is not None else int(round(0.5 + t0 * (N_REGISTER - 1.5)))
+        d0 = args.density if args.density is not None else tension_to_density(t0)
+        r0 = args.register if args.register is not None else tension_to_register(t0)
         prompt = [BOS, KEY_IDS[key], MODE_IDS[1 if is_min else 0],
                   DENS_IDS[int(np.clip(d0, 0, N_DENSITY - 1))],
                   REG_IDS[int(np.clip(r0, 0, N_REGISTER - 1))]]
@@ -150,16 +154,20 @@ def main():
             logit_fn=steerer, callback=on_token)
 
         ids = out[0].tolist()
-        # 指定小節数で切り詰める
-        bars = 0
-        cut = len(ids)
-        for j, t in enumerate(ids):
-            if t == BAR_ID:
-                bars += 1
-                if bars > args.bars:
-                    cut = j
+        # 指定小節数で切り詰める。ただし切った結果が無音になるなら
+        # 音が出るところまで伸ばす (静かな出だしを求めた場合の保険)。
+        bar_at = [j for j, t in enumerate(ids) if t == BAR_ID]
+        if len(bar_at) > args.bars:
+            cut = bar_at[args.bars]
+            while (cut < len(ids)
+                   and not any(PITCH_ID_MIN <= t <= PITCH_ID_MAX
+                               for t in ids[:cut])):
+                nxt = [b for b in bar_at if b > cut]
+                if not nxt:
+                    cut = len(ids)
                     break
-        ids = ids[:cut]
+                cut = nxt[0]
+            ids = ids[:cut]
 
         base = os.path.join(args.out, f"gen_{i+1:02d}")
         mid = decode_tokens(ids, base + ".mid", bpm=args.bpm)

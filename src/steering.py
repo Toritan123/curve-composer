@@ -32,7 +32,7 @@ import numpy as np
 import torch
 
 from src.tokenizer import (
-    BAR_ID, CHUNK_BARS, DENS_IDS, ID2TOK, KEY_IDS, MODE_IDS, N_DENSITY,
+    BAR_ID, CHUNK_BARS, DENS_IDS, EOS, ID2TOK, KEY_IDS, MODE_IDS, N_DENSITY,
     N_REGISTER, N_VEL_BINS, PITCH_IDS, POS_IDS, REG_IDS, VEL_IDS,
     scale_pitch_classes,
 )
@@ -70,6 +70,40 @@ def make_curve(shape: str, n_bars: int) -> np.ndarray:
     return np.clip(np.interp(x, src, pts), 0.0, 1.0)
 
 
+def tension_to_density(t: float) -> int:
+    """
+    緊張度(0-1) -> 音の密度レベル.
+
+    下限を1にしているのは、レベル0が「1小節に3音未満」= ほぼ無音であり、
+    カーブの始点(緊張度0)がそのまま無音の小節を延々と生む事故を防ぐため。
+    完全に静かな部分が欲しい場合は --density 0 で明示指定する。
+    """
+    return int(np.clip(round(1 + t * (N_DENSITY - 2)), 1, N_DENSITY - 1))
+
+
+def tension_to_register(t: float) -> int:
+    """
+    緊張度(0-1) -> 音域レベル. 盛り上がるほど高い音域になる.
+
+    レベル0(平均音高52未満)は学習データの0.2%しかなく、そこへ条件づけると
+    モデルが学習していない領域に入って生成が崩れる。実際に十分な例がある
+    1-3 の範囲に写像する。
+    """
+    return int(np.clip(round(1 + t * (N_REGISTER - 2)), 1, N_REGISTER - 1))
+
+
+# 制御ブロックを構成するトークンの種類 (キュー照合に使う)
+_TOKEN_GROUPS = [set(KEY_IDS), set(MODE_IDS), set(DENS_IDS), set(REG_IDS)]
+
+
+def _same_group(a: int, b: int) -> bool:
+    """2つのトークンが同じ種類 (KEY同士、DENS同士…) かどうか."""
+    for g in _TOKEN_GROUPS:
+        if a in g:
+            return b in g
+    return a == b
+
+
 class MusicSteerer:
     """生成ロジットに音楽的な介入を加えるフック."""
 
@@ -80,6 +114,7 @@ class MusicSteerer:
                  density: int | None = None,
                  register: int | None = None,
                  vel_strength: float = 1.0,
+                 density_strength: float = 1.0,
                  structure_strength: float = 0.0,
                  structure_period: int = 4,
                  device: str = "cpu"):
@@ -91,6 +126,7 @@ class MusicSteerer:
         self.fixed_density = density
         self.fixed_register = register
         self.vel_strength = float(vel_strength)
+        self.density_strength = float(density_strength)
         self.structure_strength = float(structure_strength)
         self.structure_period = max(1, int(structure_period))
         self.device = device
@@ -117,6 +153,7 @@ class MusicSteerer:
         self.bar = 0            # 今何小節目か
         self.pos = 0            # 小節内のどの位置か
         self._primed = False    # プロンプトを読み込み済みか
+        self._queue: list[int] = []   # 次に強制的に出させるトークン列
         # 構造バイアス用: (小節, 拍位置) -> その位置で鳴った音高
         self.memory: dict[tuple[int, int], list[int]] = {}
 
@@ -134,7 +171,27 @@ class MusicSteerer:
         毎ステップ idx をCPUに転送する (=GPU同期する) 必要がなくなり、
         生成が大幅に速くなる。
         """
-        t = ID2TOK.get(int(tok_id), "")
+        tok_id = int(tok_id)
+        # キューの消費は「同じ種類のトークンが来たか」で判定する。
+        # 完全一致にすると、プロンプト側の値とカーブが算出した値が
+        # 1つでも食い違ったときにキューが減らず、制御トークンが
+        # 二重に出力されてしまう。
+        if self._queue and _same_group(tok_id, self._queue[0]):
+            self._queue.pop(0)
+        elif tok_id in KEY_IDS:
+            # 制御ブロックが始まった。学習データでは必ず
+            # KEY MODE DENS REG BAR の順に並ぶので、その通りに続けさせる。
+            tension = self.cur_tension()
+            dens = (self.fixed_density if self.fixed_density is not None
+                    else tension_to_density(tension))
+            reg = (self.fixed_register if self.fixed_register is not None
+                   else tension_to_register(tension))
+            self._queue = [MODE_IDS[1 if self.is_minor else 0],
+                           DENS_IDS[int(np.clip(dens, 0, N_DENSITY - 1))],
+                           REG_IDS[int(np.clip(reg, 0, N_REGISTER - 1))],
+                           BAR_ID]
+
+        t = ID2TOK.get(tok_id, "")
         if t == "BAR":
             self.bar += 1
             self.pos = 0
@@ -153,8 +210,26 @@ class MusicSteerer:
                 self.observe(tok)
             self._primed = True
 
+        # 制御ブロックの途中なら、次に出るトークンは決まっている。
+        # これを強制しないと "DENS_1 DENS_1 DENS_1 ..." のように
+        # 同じ制御トークンを繰り返して曲が始まらないことがある。
+        if self._queue:
+            forced = torch.full_like(logits, -float("inf"))
+            forced[:, self._queue[0]] = 0.0
+            return forced
+
         logits = logits.clone()
         tension = self.cur_tension()
+
+        # 指定した小節数に達するまでは曲を終わらせない
+        if self.bar < self.total_bars:
+            logits[:, EOS] = -float("inf")
+
+        # 制御トークンは KEY から始まるブロックとしてのみ出す
+        # (単独で MODE/DENS/REG が現れるのは学習データにない形)
+        logits[:, self.mode_id_arr] = -float("inf")
+        logits[:, self.dens_id_arr] = -float("inf")
+        logits[:, self.reg_id_arr] = -float("inf")
 
         # --- A. 調性の制約 -------------------------------------------
         if self.scale_strength >= 0.999:
@@ -166,18 +241,17 @@ class MusicSteerer:
             logits[:, self.out_pitch_ids] -= 12.0 * strength
 
         # --- B. 緊張度カーブ -----------------------------------------
-        # 制御トークンは「こちらが指定した値」しか出せないようにする。
-        # モデルは8小節ごとに制御トークンを出すよう学習しているので、
-        # そのタイミングで密度・音域がカーブどおりに書き換わる。
+        # モデルは8小節ごとに制御ブロックを出すよう学習している。
+        # その先頭のKEYだけ値を固定しておけば、続くMODE/DENS/REGは
+        # observe() が積んだキューによってカーブどおりの値に書き換わる。
         self._force_choice(logits, self.key_id_arr, self.key)
-        self._force_choice(logits, self.mode_id_arr, 1 if self.is_minor else 0)
 
-        dens = (self.fixed_density if self.fixed_density is not None
-                else int(round(tension * (N_DENSITY - 1))))
-        reg = (self.fixed_register if self.fixed_register is not None
-               else int(round(0.5 + tension * (N_REGISTER - 1.5))))
-        self._force_choice(logits, self.dens_id_arr, np.clip(dens, 0, N_DENSITY - 1))
-        self._force_choice(logits, self.reg_id_arr, np.clip(reg, 0, N_REGISTER - 1))
+        # 音の詰まり具合: 緊張が高いほど小節を早く閉じさせない。
+        # 密度の制御トークンは8小節に1回しか出ないため、それだけでは
+        # カーブへの追従が弱い。小節を閉じるBARトークンを直接操作して
+        # 1小節あたりの音数をカーブに沿わせる。
+        if self.density_strength > 0:
+            logits[:, BAR_ID] -= self.density_strength * 3.0 * (tension - 0.5) * 2
 
         # 強さ(ベロシティ): 緊張が高いほど強く弾く
         if self.vel_strength > 0:
