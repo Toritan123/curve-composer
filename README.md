@@ -55,13 +55,22 @@ model into repeating and varying its own material instead of wandering.
 
 ### 4. It makes sound by itself
 
-`render.py` synthesizes audio directly: additive synthesis with per-harmonic
-decay, string inharmonicity, key-strike noise, ADSR, and FFT convolution reverb.
-Seven timbres, stereo, 44.1kHz. **Zero audio dependencies.**
+`render.py` picks the best renderer available:
+
+- **fluidsynth** with a SoundFont, when you have one — full General MIDI, all
+  128 programs and drum kits.
+- **built-in**, otherwise — additive synthesis written in NumPy (per-harmonic
+  decay, string inharmonicity, key-strike noise, ADSR, FFT convolution reverb).
+  Seven timbres, stereo, 44.1kHz, and **zero audio dependencies**, so the repo
+  makes sound on a machine with nothing installed.
 
 ```bash
-python render.py mysong.mid --timbre strings --reverb 0.4
+python render.py mysong.mid                      # auto-picks
+python render.py mysong.mid --engine builtin --timbre strings
 ```
+
+For the SoundFont path: `brew install fluid-synth`, then drop any `.sf2`/`.sf3`
+into `soundfonts/` (e.g. [MuseScore General](https://ftp.osuosl.org/pub/musescore/soundfont/MuseScore_General/), 38MB).
 
 ---
 
@@ -188,7 +197,9 @@ Useful `generate.py` flags:
 | `--structure` | Motif repetition strength |
 | `--dynamics` | How hard the curve pushes density and dynamics (`0`=off) |
 | `--bars`, `--bpm` | Length and tempo |
-| `--timbre` | `piano epiano pluck bell strings organ pad` |
+| `--engine` | `auto` / `fluidsynth` / `builtin` |
+| `--soundfont` | Path to a `.sf2`/`.sf3` |
+| `--timbre` | `piano epiano pluck bell strings organ pad` (builtin only) |
 | `--density`, `--register` | Pin these instead of following the curve |
 
 ---

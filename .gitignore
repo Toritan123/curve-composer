@@ -23,3 +23,6 @@ output/
 
 # OS
 .DS_Store
+
+# サウンドフォント (各自でダウンロード)
+soundfonts/

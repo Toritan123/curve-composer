@@ -22,7 +22,8 @@ import torch
 from src.model import GPT, GPTConfig
 from src.steering import (MusicSteerer, describe_key, make_curve, CURVE_SHAPES,
                           tension_to_density, tension_to_register)
-from src.synth import TIMBRES, midi_file_to_wav
+from src.render_engine import render as render_audio
+from src.synth import TIMBRES
 from src.tokenizer import (
     BAR_ID, BOS, DENS_IDS, EOS, KEY_IDS, MODE_IDS, N_DENSITY, N_REGISTER,
     PITCH_ID_MAX, PITCH_ID_MIN, REG_IDS, decode_tokens, tokens_to_notes_summary,
@@ -182,9 +183,10 @@ def main():
         line = (f"[✓] {base}.mid  {describe_key(key, is_min)}  "
                 f"{n_bars}小節 {n_notes}音  カーブ={args.curve}")
         if not args.no_wav:
-            midi_file_to_wav(mid, base + ".wav", timbre=args.timbre,
-                             reverb=args.reverb)
-            line += f"  -> {base}.wav"
+            _, eng = render_audio(mid, base + ".wav", engine=args.engine,
+                                  soundfont=args.soundfont,
+                                  timbre=args.timbre, reverb=args.reverb)
+            line += f"  -> {base}.wav [{eng}]"
         print(line)
 
     print(f"\n出力先: {args.out}/")

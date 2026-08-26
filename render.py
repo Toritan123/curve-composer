@@ -9,7 +9,8 @@ import argparse
 import os
 import time
 
-from src.synth import DEFAULT_TIMBRE, TIMBRES, midi_file_to_wav
+from src.render_engine import render as render_audio
+from src.synth import DEFAULT_TIMBRE, TIMBRES
 
 
 def main():
@@ -18,8 +19,12 @@ def main():
     ap.add_argument("midi", nargs="+", help="変換するMIDIファイル")
     ap.add_argument("-o", "--out", default=None,
                     help="出力先 (1ファイルのときのみ. 省略で同名の.wav)")
+    ap.add_argument("--engine", default="auto",
+                    choices=["auto", "fluidsynth", "builtin"],
+                    help="音源. autoはfluidsynth+サウンドフォントがあれば使う")
+    ap.add_argument("--soundfont", default=None, help=".sf2/.sf3 のパス")
     ap.add_argument("--timbre", default=DEFAULT_TIMBRE, choices=sorted(TIMBRES),
-                    help="音色")
+                    help="音色 (builtinエンジンのときだけ有効)")
     ap.add_argument("--reverb", type=float, default=0.25, help="残響 0-1")
     ap.add_argument("--mono", action="store_true", help="モノラルで出力")
     ap.add_argument("--sr", type=int, default=44100, help="サンプリングレート")
@@ -35,14 +40,15 @@ def main():
         out = args.out or os.path.splitext(path)[0] + ".wav"
         t = time.time()
         try:
-            midi_file_to_wav(path, out, timbre=args.timbre, sr=args.sr,
-                             reverb=args.reverb, stereo=not args.mono)
+            _, eng = render_audio(path, out, engine=args.engine,
+                                  soundfont=args.soundfont,
+                                  timbre=args.timbre, sr=args.sr,
+                                  reverb=args.reverb, stereo=not args.mono)
         except Exception as e:
             print(f"[!] {path}: 変換に失敗しました ({e})")
             continue
         mb = os.path.getsize(out) / 1e6
-        print(f"[✓] {path} -> {out}  ({mb:.1f}MB, {time.time()-t:.1f}秒, "
-              f"音色={args.timbre})")
+        print(f"[✓] {path} -> {out}  ({mb:.1f}MB, {time.time()-t:.1f}秒, {eng})")
 
 
 if __name__ == "__main__":
