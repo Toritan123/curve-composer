@@ -6,9 +6,9 @@ GPTを学習する.
     ./.venv/bin/python train.py --iters 12000      # 長めに学習
     ./.venv/bin/python train.py --resume           # 続きから
 
-出力:
-    checkpoints/model.pt       … 検証lossが最良の重み
-    checkpoints/last.pt        … 直近の重み (再開用)
+出力 (mode は data/meta.json による):
+    checkpoints/model_<mode>.pt   … 検証lossが最良の重み
+    checkpoints/last_<mode>.pt    … 直近の重み (再開用)
 """
 import argparse
 import json
@@ -21,8 +21,10 @@ import torch
 
 from src.model import GPT, GPTConfig
 
-CKPT_BEST = "checkpoints/model.pt"
-CKPT_LAST = "checkpoints/last.pt"
+# 保存先はモードごとに分ける。ピアノ用とGM用は語彙が違うため、
+# 同じ名前に書くと取り違えて意味のない曲が出る。
+def ckpt_paths(mode: str) -> tuple[str, str]:
+    return f"checkpoints/model_{mode}.pt", f"checkpoints/last_{mode}.pt"
 
 
 def get_device():
@@ -113,10 +115,12 @@ def main():
     train_data = np.load("data/train.npy")
     val_data = np.load("data/val.npy")
     meta = json.load(open("data/meta.json"))
+    mode = meta.get("mode", "piano")
+    CKPT_BEST, CKPT_LAST = ckpt_paths(mode)
     device = get_device()
 
     print(f"device={device}  学習{train_data.size:,}トークン "
-          f"検証{val_data.size:,}トークン  語彙{meta['vocab_size']}")
+          f"検証{val_data.size:,}トークン  語彙{meta['vocab_size']} (mode={mode})")
 
     cfg = GPTConfig(vocab_size=meta["vocab_size"], block_size=args.block_size,
                     n_layer=args.n_layer, n_head=args.n_head,
@@ -206,10 +210,10 @@ def main():
                 best = vl
                 torch.save({"model": model.state_dict(), "cfg": cfg.to_dict(),
                             "iter": it + 1, "val_loss": vl,
-                            "mode": meta.get("mode", "piano")}, CKPT_BEST)
+                            "mode": mode}, CKPT_BEST)
             torch.save({"model": model.state_dict(), "opt": opt.state_dict(),
                         "cfg": cfg.to_dict(), "iter": it + 1, "best": best,
-                        "mode": meta.get("mode", "piano")}, CKPT_LAST)
+                        "mode": mode}, CKPT_LAST)
 
     print(f"\n[✓] 学習完了  最良 val loss = {best:.4f}  "
           f"(パープレキシティ {math.exp(best):.2f})")
