@@ -104,6 +104,7 @@ class GMSteerer:
         self.used: set[int] = set()
         self.notes_in_bar = 0
         self.max_notes_per_bar = 200
+        self.after_note = False      # 直前が VEL (音が完結した直後) か
 
         self.palette = list(instruments) if instruments else None
         if self.palette:
@@ -151,6 +152,7 @@ class GMSteerer:
                            BAR_ID]
 
         s = ID2TOK.get(tok_id, "")
+        self.after_note = s.startswith("VEL_")
         if s == "BAR":
             self.bar += 1; self.pos = 0; self.cur_prog = None
             self.notes_in_bar = 0
@@ -225,10 +227,18 @@ class GMSteerer:
             # 学習データは1小節33音程度で、3.0では倍以上になった。
             logits[:, BAR_ID] -= self.dynamics * 1.5 * (t - 0.5) * 2
 
-        # 安全弁: 1小節に詰め込みすぎたら、逆に小節を閉じさせる。
+        # 安全弁: 1小節に詰め込みすぎたら小節を閉じさせる。
         # 密度の抑制とEOS禁止が重なると、モデルが小節を閉じられないまま
-        # 音を出し続けることがある (実際に2小節へ1470音入った)。
+        # 音を出し続けることがある (実測で1小節945音)。
+        # 押し上げるだけでは足りないことがあるため、限界の2倍を超えたら
+        # 「音が完結した直後」に限ってBARを強制する。
+        # 音の途中で切ると PITCH に DUR/VEL が付かない形になるので、
+        # 直前が VEL のときだけ実行する。
         if self.notes_in_bar > self.max_notes_per_bar:
+            if self.notes_in_bar > self.max_notes_per_bar * 2 and self.after_note:
+                forced = torch.full_like(logits, -float("inf"))
+                forced[:, BAR_ID] = 0.0
+                return forced
             logits[:, BAR_ID] += 6.0
 
         # 4. 構造 (同じパートの N小節前・同じ拍 を参照)

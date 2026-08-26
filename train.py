@@ -104,6 +104,11 @@ def main():
     ap.add_argument("--eval_every", type=int, default=250)
     ap.add_argument("--eval_iters", type=int, default=40)
     ap.add_argument("--resume", action="store_true")
+    ap.add_argument("--init_from", default=None, metavar="CKPT",
+                    help="重みだけ引き継いで学習を始める (微調整用). "
+                         "最適化状態と反復回数は引き継がない")
+    ap.add_argument("--tag", default=None,
+                    help="保存名の接尾辞. 例 --tag jpop で model_gm_jpop.pt")
     ap.add_argument("--seed", type=int, default=1337)
     args = ap.parse_args()
 
@@ -116,7 +121,7 @@ def main():
     val_data = np.load("data/val.npy")
     meta = json.load(open("data/meta.json"))
     mode = meta.get("mode", "piano")
-    CKPT_BEST, CKPT_LAST = ckpt_paths(mode)
+    CKPT_BEST, CKPT_LAST = ckpt_paths(mode + (f"_{args.tag}" if args.tag else ""))
     device = get_device()
 
     print(f"device={device}  学習{train_data.size:,}トークン "
@@ -139,6 +144,20 @@ def main():
         lr=args.lr, betas=(0.9, 0.95), eps=1e-8)
 
     start_it, best = 0, float("inf")
+    if args.init_from:
+        # 微調整: 既存モデルの重みだけ読み込み、学習は最初から数え直す
+        src = torch.load(args.init_from, map_location=device)
+        if src["cfg"]["vocab_size"] != cfg.vocab_size:
+            raise SystemExit(
+                f"[!] 語彙が違います ({src['cfg']['vocab_size']} と {cfg.vocab_size})。"
+                f"同じモード同士でないと微調整できません。")
+        if src["cfg"]["block_size"] != cfg.block_size:
+            raise SystemExit(
+                f"[!] 文脈長が違います ({src['cfg']['block_size']} と {cfg.block_size})。"
+                f"--block_size {src['cfg']['block_size']} を指定してください。")
+        model.load_state_dict(src["model"])
+        print(f"[i] {args.init_from} の重みから微調整を開始 "
+              f"(元は {src.get('iter','?')}反復)")
     if args.resume and os.path.exists(CKPT_LAST):
         ck = torch.load(CKPT_LAST, map_location=device)
         model.load_state_dict(ck["model"])

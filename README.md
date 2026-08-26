@@ -225,6 +225,31 @@ python generate_gm.py --continue-from mysong.mid --context-bars 8 --bars 16
 It reads the last bars of your file and writes what comes next, keeping your
 file's own instruments unless you override `--instruments`.
 
+### Adapt it to your own collection
+
+The released weights know Western pop and rock, because that is what Lakh is.
+If you have a few hundred MIDI files of your own, fine-tuning moves the style
+without starting over:
+
+```bash
+python prepare_data.py --dir /path/to/your/midi --mode gm
+python train.py --init_from checkpoints/model_gm.pt --tag mine \
+    --block_size 1024 --batch_size 2 --accum 4 \
+    --lr 1.5e-4 --iters 1200
+python generate_gm.py --ckpt checkpoints/model_gm_jpop.pt --instruments band
+```
+
+`--init_from` takes the weights and nothing else — the optimizer state and step
+count start fresh, which is what fine-tuning wants. `--tag` keeps the result in
+its own file so the base model survives.
+
+A few hundred songs is enough to shift the idiom: 705 files of Japanese pop
+arrangements start at a validation loss of 0.99, where training from scratch
+would start near 5.8. The base model does the heavy lifting.
+
+**One caution**: weights fine-tuned on copyrighted arrangements are a different
+legal situation from the base model. Keep those local.
+
 ### What GM mode costs
 
 A multi-track bar is ~164 tokens, so a 1024-token context holds about 6.5
@@ -471,6 +496,29 @@ python generate_gm.py --continue-from mysong.mid --context-bars 8 --bars 16
 
 元ファイルの末尾を読んで続きを書きます。`--instruments` を省略すれば
 元曲の楽器編成をそのまま引き継ぎます。
+
+### 自分のコレクションに合わせる
+
+公開している重みはLakh由来なので、知っているのは主に洋楽のポップ/ロックです。
+手元に数百曲のMIDIがあれば、一から学習し直さずに作風を寄せられます。
+
+```bash
+python prepare_data.py --dir /path/to/your/midi --mode gm
+python train.py --init_from checkpoints/model_gm.pt --tag mine \
+    --block_size 1024 --batch_size 2 --accum 4 \
+    --lr 1.5e-4 --iters 1200
+python generate_gm.py --ckpt checkpoints/model_gm_mine.pt --instruments band
+```
+
+`--init_from` は重みだけを引き継ぎます(最適化状態と反復回数は初期化)。
+`--tag` で別ファイルに保存されるので、元のモデルは残ります。
+
+数百曲で十分に作風は動きます。J-POP編曲705曲の場合、**開始時点の検証lossが
+0.99**でした。ゼロから学習すると5.8付近から始まるので、土台のモデルが
+大部分を担っていることが分かります。
+
+**注意**: 商業曲の編曲で微調整した重みは、元のモデルとは権利上の位置づけが
+違います。手元に留めてください。
 
 ### GMモードの代償
 

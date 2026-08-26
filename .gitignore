@@ -5,11 +5,8 @@ __pycache__/
 venv/
 *.egg-info/
 
-# 学習データ (再ダウンロード・再生成できるので置かない)
-data/midi/
-data/raw/
-data/*.npy
-data/meta.json
+# 学習データ一式 (再生成できるので置かない. サブフォルダも含めて除外)
+data/
 
 # 学習成果物 (大きいのでリリースに添付する)
 checkpoints/*.pt
@@ -26,5 +23,3 @@ output/
 
 # サウンドフォント (各自でダウンロード)
 soundfonts/
-data/piano_v1/
-checkpoints/*.pt
