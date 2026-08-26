@@ -253,13 +253,16 @@ class MusicSteerer:
         if self.density_strength > 0:
             logits[:, BAR_ID] -= self.density_strength * 3.0 * (tension - 0.5) * 2
 
-        # 強さ(ベロシティ): 緊張が高いほど強く弾く
+        # 強さ(ベロシティ): 緊張が高いほど強く弾く。
+        # 目標値との距離で罰を与えると1つの値に張り付いて演奏が平坦になるので、
+        # 分布全体を上下にずらすだけにして、モデル本来のばらつきを残す。
         if self.vel_strength > 0:
-            target = tension * (N_VEL_BINS - 1)
-            bias = -self.vel_strength * 0.55 * torch.abs(
-                torch.arange(N_VEL_BINS, device=logits.device,
-                             dtype=logits.dtype) - target)
-            logits[:, self.vel_id_arr] += bias
+            idx = torch.arange(N_VEL_BINS, device=logits.device,
+                               dtype=logits.dtype)
+            center = (N_VEL_BINS - 1) / 2.0
+            logits[:, self.vel_id_arr] += (
+                self.vel_strength * 1.2 * (tension - 0.5) * 2.0
+                * (idx - center) / center)
 
         # --- C. 構造バイアス -----------------------------------------
         if self.structure_strength > 0:

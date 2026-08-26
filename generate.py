@@ -92,8 +92,15 @@ def main():
 
     a = ap.add_argument_group("音声化")
     a.add_argument("--bpm", type=float, default=110.0)
-    a.add_argument("--timbre", default="piano", choices=sorted(TIMBRES))
+    a.add_argument("--engine", default="auto",
+                   choices=["auto", "fluidsynth", "builtin"],
+                   help="音源. autoはfluidsynth+サウンドフォントがあれば使う")
+    a.add_argument("--soundfont", default=None, help=".sf2/.sf3 のパス")
+    a.add_argument("--timbre", default="piano", choices=sorted(TIMBRES),
+                   help="音色 (builtinエンジンのときだけ有効)")
     a.add_argument("--reverb", type=float, default=0.25)
+    a.add_argument("--keep-wav", action="store_true",
+                   help="MP3に変換した後もWAVを残す (既定は消す)")
     a.add_argument("--no_wav", action="store_true", help="WAVを作らない")
 
     args = ap.parse_args()
@@ -183,10 +190,11 @@ def main():
         line = (f"[✓] {base}.mid  {describe_key(key, is_min)}  "
                 f"{n_bars}小節 {n_notes}音  カーブ={args.curve}")
         if not args.no_wav:
-            _, eng = render_audio(mid, base + ".wav", engine=args.engine,
+            _p, eng = render_audio(mid, base + ".wav", engine=args.engine,
                                   soundfont=args.soundfont,
-                                  timbre=args.timbre, reverb=args.reverb)
-            line += f"  -> {base}.wav [{eng}]"
+                                  timbre=args.timbre, reverb=args.reverb,
+                                  keep_wav=args.keep_wav)
+            line += f"  -> {os.path.basename(_p)} [{eng}]"
         print(line)
 
     print(f"\n出力先: {args.out}/")

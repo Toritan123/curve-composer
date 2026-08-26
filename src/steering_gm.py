@@ -89,6 +89,7 @@ class GMSteerer:
                  dynamics: float = 1.0,
                  structure_strength: float = 0.6,
                  structure_period: int = 4,
+                 ensemble_push: float = 1.5,
                  device: str = "cpu"):
         self.key = int(key) % 12
         self.is_minor = bool(is_minor)
@@ -99,6 +100,8 @@ class GMSteerer:
         self.dynamics = float(dynamics)
         self.structure_strength = float(structure_strength)
         self.structure_period = max(1, int(structure_period))
+        self.ensemble_push = float(ensemble_push)
+        self.used: set[int] = set()
 
         self.palette = list(instruments) if instruments else None
         if self.palette:
@@ -150,8 +153,10 @@ class GMSteerer:
             self.bar += 1; self.pos = 0; self.cur_prog = None
         elif s == "INST_DRUM":
             self.cur_prog = DRUM_PROGRAM; self.pos = 0
+            self.used.add(DRUM_PROGRAM)
         elif s.startswith("INST_"):
             self.cur_prog = int(s[5:]); self.pos = 0
+            self.used.add(self.cur_prog)
         elif s.startswith("POS_"):
             self.pos = int(s[4:])
         elif s.startswith("PITCH_"):
@@ -179,9 +184,15 @@ class GMSteerer:
         if self.bar < self.total_bars:
             logits[:, EOS] = -float("inf")
 
-        # 1. 編成の固定
+        # 1. 編成の固定 + 宣言したのに未登場のパートを後押しする
         if len(self.banned_inst):
             logits[:, self.banned_inst] = -float("inf")
+        if self.palette and self.ensemble_push > 0:
+            unused = [p for p in self.palette if p not in self.used]
+            if unused:
+                ids = torch.tensor([_inst_token(p) for p in unused],
+                                   dtype=torch.long, device=logits.device)
+                logits[:, ids] += self.ensemble_push
 
         # 制御トークンは KEY から始まるブロックとしてのみ許す
         logits[:, self.mode_id_arr] = -float("inf")
@@ -199,13 +210,16 @@ class GMSteerer:
 
         # 3. パート別の強弱と密度
         if self.dynamics > 0:
-            target = t * (N_VEL_BINS - 1)
-            bias = -self.dynamics * 0.55 * torch.abs(
-                torch.arange(N_VEL_BINS, device=logits.device,
-                             dtype=logits.dtype) - target)
-            logits[:, self.vel_id_arr] += bias
+            # 分布を上下にずらすだけにして、演奏のばらつきを保つ
+            vidx = torch.arange(N_VEL_BINS, device=logits.device,
+                                dtype=logits.dtype)
+            center = (N_VEL_BINS - 1) / 2.0
+            logits[:, self.vel_id_arr] += (
+                self.dynamics * 1.2 * (t - 0.5) * 2.0 * (vidx - center) / center)
             # 緊張が高いほど小節を早く閉じさせない = 音が詰まる
-            logits[:, BAR_ID] -= self.dynamics * 3.0 * (t - 0.5) * 2
+            # 係数を強くしすぎると1小節に音を詰め込みすぎる。
+            # 学習データは1小節33音程度で、3.0では倍以上になった。
+            logits[:, BAR_ID] -= self.dynamics * 1.5 * (t - 0.5) * 2
 
         # 4. 構造 (同じパートの N小節前・同じ拍 を参照)
         if self.structure_strength > 0 and prog is not None:

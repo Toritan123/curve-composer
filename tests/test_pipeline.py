@@ -278,6 +278,52 @@ def test_gm():
     check("編成外の楽器が禁止される", allowed == [0, 128], f"許可={allowed}")
 
 
+def test_no_stuck_notes():
+    """
+    同じ音高の重なりを残さないこと.
+
+    重なったままMIDIにすると note_on/note_off の対応が崩れ、音源側で
+    音が止まらなくなる。実際に2.3秒の曲が14時間分レンダリングされ、
+    8.8GBのWAVでディスクを使い切った。
+    """
+    print("\n[重複ノート]")
+    import pretty_midi
+    from src.tokenizer_gm import merge_overlaps
+
+    N = pretty_midi.Note
+    merged = merge_overlaps([N(80, 60, 0.0, 1.0), N(90, 60, 0.5, 1.5),
+                             N(70, 64, 0.0, 0.5), N(80, 60, 2.0, 2.5)])
+    check("重なる同音を1つにまとめる", len(merged) == 3, f"{len(merged)}音")
+    check("重なりを統合して長さを伸ばす",
+          any(n.pitch == 60 and abs(n.end - 1.5) < 1e-6 for n in merged))
+    check("離れた同音は分けたまま",
+          sum(1 for n in merged if n.pitch == 60) == 2)
+
+    def overlapping(pm):
+        for inst in pm.instruments:
+            seen = {}
+            for n in sorted(inst.notes, key=lambda x: x.start):
+                if n.pitch in seen and n.start < seen[n.pitch] - 1e-6:
+                    return True
+                seen[n.pitch] = max(seen.get(n.pitch, 0), n.end)
+        return False
+
+    # 同じ拍に同じ音高を何度も出すトークン列を復元しても重なりが残らない
+    from src.tokenizer_gm import (BOS as G_BOS, BAR_ID as G_BAR, INST_IDS,
+                                  POS_IDS as G_POS, PITCH_IDS as G_PITCH,
+                                  DUR_IDS as G_DUR, VEL_IDS as G_VEL,
+                                  decode_tokens as g_decode)
+    ids = [G_BOS, G_BAR, INST_IDS[0]]
+    for _ in range(6):
+        ids += [G_POS[0], G_PITCH[60], G_DUR[7], G_VEL[5]]
+    with tempfile.TemporaryDirectory() as d:
+        out = g_decode(ids, os.path.join(d, "dup.mid"), bpm=120)
+        pm = pretty_midi.PrettyMIDI(out)
+        check("復元したMIDIに重なりが残らない", not overlapping(pm))
+        check("音が消えてしまわない",
+              sum(len(i.notes) for i in pm.instruments) >= 1)
+
+
 def main():
     print("=" * 56)
     print("midi-music-ai セルフテスト")
@@ -288,6 +334,7 @@ def main():
     test_steering()
     test_batching_on_device()
     test_gm()
+    test_no_stuck_notes()
     print("\n" + "=" * 56)
     print(f"結果: {len(PASS)} 成功 / {len(FAIL)} 失敗")
     if FAIL:

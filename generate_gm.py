@@ -77,9 +77,11 @@ def main():
                    help="元MIDIの末尾から何小節を手がかりにするか")
 
     s = ap.add_argument_group("サンプリング")
-    s.add_argument("--temperature", type=float, default=0.95)
-    s.add_argument("--top_k", type=int, default=40)
-    s.add_argument("--top_p", type=float, default=0.95)
+    # GMは語彙が広く、控えめなサンプリングだと同じ数音を繰り返してしまう。
+    # 温度1.1/top_k100で、1パートの音種が学習データ(中央値13)並みになる。
+    s.add_argument("--temperature", type=float, default=1.1)
+    s.add_argument("--top_k", type=int, default=100)
+    s.add_argument("--top_p", type=float, default=0.97)
 
     a = ap.add_argument_group("音声化")
     a.add_argument("--bpm", type=float, default=110.0)
@@ -87,6 +89,8 @@ def main():
                    choices=["auto", "fluidsynth", "builtin"])
     a.add_argument("--soundfont", default=None)
     a.add_argument("--timbre", default="piano", choices=sorted(TIMBRES))
+    a.add_argument("--keep-wav", action="store_true",
+                   help="MP3に変換した後もWAVを残す (既定は消す)")
     a.add_argument("--no_wav", action="store_true")
     args = ap.parse_args()
 
@@ -184,9 +188,10 @@ def main():
         line = (f"[✓] {base}.mid  {NOTE_NAMES[key]}{'m' if args.minor else ''}  "
                 f"{b}小節 {n}音  {len(progs)}パート")
         if not args.no_wav:
-            _, eng = render_audio(mid, base + ".wav", engine=args.engine,
-                                  soundfont=args.soundfont, timbre=args.timbre)
-            line += f"  -> {base}.wav [{eng}]"
+            _p, eng = render_audio(mid, base + ".wav", engine=args.engine,
+                                  soundfont=args.soundfont, timbre=args.timbre,
+                                  keep_wav=args.keep_wav)
+            line += f"  -> {os.path.basename(_p)} [{eng}]"
         print(line)
         print(f"     使われた楽器: {', '.join(program_name(p) for p in progs)}")
 

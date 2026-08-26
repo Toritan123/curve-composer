@@ -163,6 +163,14 @@ def build_grid(pm: pretty_midi.PrettyMIDI):
         grid[s:-1:STEPS_PER_BEAT] = (
             beats[:-1] + (beats[1:] - beats[:-1]) * s / STEPS_PER_BEAT)
     grid[-1] = beats[-1]
+
+    # 最後の拍より後ろにある音は、そのままだと全部グリッド終端に丸められ、
+    # 同じ位置・同じ音高のノートが重複してしまう (音源側で音が止まらなくなる)。
+    # 数拍ぶん先までグリッドを延ばして、終端での押し潰しを防ぐ。
+    step = float(np.median(np.diff(grid)))
+    if step > 0:
+        tail = grid[-1] + step * np.arange(1, STEPS_PER_BEAT * 8 + 1)
+        grid = np.concatenate([grid, tail])
     return grid
 
 
@@ -357,6 +365,8 @@ def decode_tokens(ids, out_path: str, bpm: float = 100.0,
             break
     flush()
 
+    from src.tokenizer_gm import merge_overlaps
+    inst.notes = merge_overlaps(inst.notes)
     pm.instruments.append(inst)
     if not inst.notes:
         return None

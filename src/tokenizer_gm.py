@@ -207,6 +207,36 @@ def _control_tokens(bars, start_bar, span):
             REG_IDS[_register_level(float(np.mean(pitches)))]]
 
 
+def merge_overlaps(notes):
+    """
+    同じ音高が重なっているノートを1つにまとめる.
+
+    生成結果には同じ拍で同じ音高が複数回現れることがある。そのまま
+    MIDIに書くと note_on と note_off の対応が崩れ、音源側で音が
+    止まらなくなる (実際に2.3秒の曲が14時間分レンダリングされた)。
+    重なりは1つの長いノートに統合する。
+    """
+    if not notes:
+        return notes
+    by_pitch = {}
+    for n in notes:
+        by_pitch.setdefault(n.pitch, []).append(n)
+    out = []
+    for pitch, group in by_pitch.items():
+        group.sort(key=lambda n: n.start)
+        cur = group[0]
+        for nxt in group[1:]:
+            if nxt.start < cur.end - 1e-6:      # 重なっている
+                cur.end = max(cur.end, nxt.end)
+                cur.velocity = max(cur.velocity, nxt.velocity)
+            else:
+                out.append(cur)
+                cur = nxt
+        out.append(cur)
+    out.sort(key=lambda n: (n.start, n.pitch))
+    return out
+
+
 def decode_tokens(ids, out_path: str, bpm: float = 110.0):
     """トークン列を GM マルチトラック MIDI として書き出す."""
     step = (60.0 / bpm) / STEPS_PER_BEAT
@@ -254,6 +284,7 @@ def decode_tokens(ids, out_path: str, bpm: float = 110.0):
     flush()
 
     for inst in insts.values():
+        inst.notes = merge_overlaps(inst.notes)
         if inst.notes:
             pm.instruments.append(inst)
     if not pm.instruments:
