@@ -21,14 +21,27 @@ from multiprocessing import Pool
 
 import numpy as np
 
-from src.tokenizer import VOCAB_SIZE, encode_midi, CHUNK_BARS, BAR_STEPS
+from src.tokenizer import BAR_STEPS
+
+_MODE = "piano"
+_MAX_TRACKS = 5
 
 
 def _encode_one(path):
+    """1ファイルをトークン化する (プロセスプールから呼ばれる)."""
     try:
-        return path, encode_midi(path)
+        if _MODE == "gm":
+            from src.tokenizer_gm import encode_midi as enc
+            return path, enc(path, max_tracks=_MAX_TRACKS)
+        from src.tokenizer import encode_midi as enc
+        return path, enc(path)
     except Exception:
         return path, []
+
+
+def _init_worker(mode, max_tracks):
+    global _MODE, _MAX_TRACKS
+    _MODE, _MAX_TRACKS = mode, max_tracks
 
 
 def main():
@@ -37,6 +50,12 @@ def main():
     ap.add_argument("--workers", type=int, default=max(1, os.cpu_count() - 1))
     ap.add_argument("--val_frac", type=float, default=0.05)
     ap.add_argument("--seed", type=int, default=1234)
+    ap.add_argument("--mode", default="piano", choices=["piano", "gm"],
+                    help="piano=全パートを1本に統合 / gm=GMマルチトラック")
+    ap.add_argument("--max_tracks", type=int, default=5,
+                    help="gmモードで残す最大パート数")
+    ap.add_argument("--limit", type=int, default=0,
+                    help="使う曲数の上限 (0=全部). 大きすぎるコーパス向け")
     args = ap.parse_args()
 
     paths = []
@@ -47,8 +66,19 @@ def main():
         print(f"[!] {args.dir}/ にMIDIがありません。")
         return
 
-    print(f"{len(paths)} 個のMIDIを {args.workers} プロセスで変換します…")
-    with Pool(args.workers) as pool:
+    if args.limit and len(paths) > args.limit:
+        random.Random(args.seed).shuffle(paths)
+        paths = sorted(paths[:args.limit])
+
+    if args.mode == "gm":
+        from src.tokenizer_gm import VOCAB_SIZE as VS, CHUNK_BARS as CB
+    else:
+        from src.tokenizer import VOCAB_SIZE as VS, CHUNK_BARS as CB
+
+    print(f"{len(paths)} 個のMIDIを {args.workers} プロセスで変換します "
+          f"(mode={args.mode})…")
+    with Pool(args.workers, initializer=_init_worker,
+              initargs=(args.mode, args.max_tracks)) as pool:
         results = pool.map(_encode_one, paths, chunksize=8)
 
     songs = [ids for _, ids in results if len(ids) > 32]
@@ -69,13 +99,15 @@ def main():
     np.save("data/train.npy", train)
     np.save("data/val.npy", val)
     meta = {
-        "vocab_size": VOCAB_SIZE,
+        "vocab_size": VS,
+        "mode": args.mode,
+        "max_tracks": args.max_tracks,
         "n_songs": len(songs),
         "n_train_songs": len(train_songs),
         "n_val_songs": len(val_songs),
         "train_tokens": int(train.size),
         "val_tokens": int(val.size),
-        "chunk_bars": CHUNK_BARS,
+        "chunk_bars": CB,
         "bar_steps": BAR_STEPS,
         "source_dir": args.dir,
     }
@@ -87,7 +119,7 @@ def main():
     print(f"    学習 {train.size:,} トークン / 検証 {val.size:,} トークン")
     print(f"    1曲あたり平均 {int(np.mean(lens)):,} トークン "
           f"(最短 {min(lens):,} / 最長 {max(lens):,})")
-    print(f"    語彙サイズ {VOCAB_SIZE}")
+    print(f"    語彙サイズ {VS} (mode={args.mode})")
 
 
 if __name__ == "__main__":

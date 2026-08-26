@@ -217,6 +217,67 @@ def test_batching_on_device():
             check(f"{dev}: CPUと同じ内容が転送される", torch.equal(ref, cpu_x))
 
 
+def test_gm():
+    """GMマルチトラック: 楽器・ドラムが往復で保たれるか, 編成固定が効くか."""
+    print("\n[GMマルチトラック]")
+    import pretty_midi
+    from src.tokenizer_gm import (
+        VOCAB_SIZE as GM_VOCAB, BAR_ID as GM_BAR, BOS as GM_BOS,
+        DRUM_PROGRAM, INST_IDS, decode_tokens as gm_decode,
+        encode_midi as gm_encode, summary as gm_summary,
+    )
+    from src.steering_gm import GMSteerer, parse_instruments
+
+    check("GM語彙が構築できる", GM_VOCAB > 300, f"vocab={GM_VOCAB}")
+    check("編成プリセットが解決できる",
+          parse_instruments("band") == [0, 30, 33, 128])
+    check("楽器名でも指定できる",
+          parse_instruments("piano,bass,drums") == [0, 32, 128])
+
+    with tempfile.TemporaryDirectory() as d:
+        # 3パート (ピアノ / ベース / ドラム) のMIDIを作る
+        pm = pretty_midi.PrettyMIDI(initial_tempo=120)
+        for prog, is_drum, pitches in ((0, False, [60, 64, 67]),
+                                       (33, False, [36, 38]),
+                                       (0, True, [36, 42])):
+            inst = pretty_midi.Instrument(program=prog, is_drum=is_drum)
+            t = 0.0
+            for _ in range(16):
+                for p in pitches:
+                    inst.notes.append(pretty_midi.Note(90, p, t, t + 0.25))
+                t += 0.25
+            pm.instruments.append(inst)
+        src = os.path.join(d, "gm.mid")
+        pm.write(src)
+
+        ids = gm_encode(src, max_tracks=5)
+        check("GM MIDIをトークン化できる", len(ids) > 64, f"{len(ids)}トークン")
+        n, b, progs = gm_summary(ids)
+        check("3パートが保たれる", len(progs) == 3, f"progs={progs}")
+        check("ドラムが残る", DRUM_PROGRAM in progs)
+
+        out = gm_decode(ids, os.path.join(d, "out.mid"), bpm=120)
+        back = pretty_midi.PrettyMIDI(out)
+        check("マルチトラックMIDIに戻せる", len(back.instruments) == 3,
+              f"{len(back.instruments)}パート")
+        check("ドラムフラグが復元される",
+              any(i.is_drum for i in back.instruments))
+        check("program番号が復元される",
+              {i.program for i in back.instruments if not i.is_drum} == {0, 33})
+        a = sum(len(i.notes) for i in pm.instruments)
+        bb = sum(len(i.notes) for i in back.instruments)
+        check("往復で音数が保たれる", abs(a - bb) <= max(2, a * 0.05),
+              f"{a} -> {bb}")
+
+    # 編成固定: 指定外の楽器トークンが禁止されるか
+    st = GMSteerer(key=0, instruments=[0, 128], total_bars=8)
+    lg = torch.zeros(1, GM_VOCAB)
+    out = st(lg, torch.tensor([[GM_BOS]]), 0)
+    allowed = [i for i, t in enumerate(INST_IDS)
+               if np.isfinite(out[0, t].item())]
+    check("編成外の楽器が禁止される", allowed == [0, 128], f"許可={allowed}")
+
+
 def main():
     print("=" * 56)
     print("midi-music-ai セルフテスト")
@@ -226,6 +287,7 @@ def main():
     test_model()
     test_steering()
     test_batching_on_device()
+    test_gm()
     print("\n" + "=" * 56)
     print(f"結果: {len(PASS)} 成功 / {len(FAIL)} 失敗")
     if FAIL:

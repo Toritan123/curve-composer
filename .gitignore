@@ -26,3 +26,5 @@ output/
 
 # サウンドフォント (各自でダウンロード)
 soundfonts/
+data/piano_v1/
+checkpoints/*.pt

@@ -131,7 +131,7 @@ def scale_pitch_classes(key: int, is_minor: bool, allow_extra=True):
 
 
 # --- グリッド生成 ---------------------------------------------------------
-def _build_grid(pm: pretty_midi.PrettyMIDI):
+def build_grid(pm: pretty_midi.PrettyMIDI):
     """
     拍の時刻から16分音符グリッドの時刻配列を作る. 失敗時は None.
 
@@ -166,7 +166,7 @@ def _build_grid(pm: pretty_midi.PrettyMIDI):
     return grid
 
 
-def _best_bar_phase(onsets: np.ndarray, n_grid: int) -> int:
+def best_bar_phase(onsets: np.ndarray, n_grid: int) -> int:
     """
     小節線をどこに置くと音楽的に自然かを決める.
 
@@ -205,6 +205,11 @@ def _register_level(mean_pitch: float) -> int:
     return N_REGISTER - 1
 
 
+# 旧名 (他モジュールが参照している場合のため)
+_build_grid = build_grid
+_best_bar_phase = best_bar_phase
+
+
 # --- エンコード: MIDI -> トークンID列 --------------------------------------
 def encode_midi(path: str, with_control: bool = True) -> list[int]:
     """1つのMIDIファイルをトークンID列に変換する. 失敗時は空リスト."""
@@ -213,7 +218,7 @@ def encode_midi(path: str, with_control: bool = True) -> list[int]:
     except Exception:
         return []
 
-    grid = _build_grid(pm)
+    grid = build_grid(pm)
     if grid is None:
         return []
 
@@ -242,7 +247,7 @@ def encode_midi(path: str, with_control: bool = True) -> list[int]:
     ei = nearest_grid(ends)
 
     # 小節線の位相を決めてから、その分だけグリッドをずらす
-    phase = _best_bar_phase(si, len(grid))
+    phase = best_bar_phase(si, len(grid))
 
     # 位相ぶん戻すと曲頭の音が負の位置になるので、全体を1小節後ろへずらす。
     # (小節内での位置は変わらないまま、音を1つも捨てずに済む)
