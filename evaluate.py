@@ -18,6 +18,7 @@ import os
 import numpy as np
 import torch
 
+from src.checkpoints import load_checkpoint
 from src.model import GPT, GPTConfig
 from src.steering import (MusicSteerer, make_curve, tension_to_density,
                           tension_to_register)
@@ -141,7 +142,7 @@ def run_setting(model, device, name, n, bars, curve_name, scale, structure,
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--ckpt", default="checkpoints/model.pt")
+    ap.add_argument("--ckpt", default="checkpoints/model_piano.pt")
     ap.add_argument("--n", type=int, default=6, help="各設定あたりの生成数")
     ap.add_argument("--bars", type=int, default=32)
     ap.add_argument("--key", type=int, default=0)
@@ -153,10 +154,8 @@ def main():
                     choices=["auto", "cpu", "mps", "cuda"])
     args = ap.parse_args()
 
-    if not os.path.exists(args.ckpt):
-        raise SystemExit(f"[!] {args.ckpt} がありません。")
     device = get_device(args.device)
-    ck = torch.load(args.ckpt, map_location=device)
+    ck = load_checkpoint(args.ckpt, "piano", device)
     model = GPT(GPTConfig(**ck["cfg"])).to(device)
     model.load_state_dict(ck["model"])
     model.eval()

@@ -102,6 +102,8 @@ class GMSteerer:
         self.structure_period = max(1, int(structure_period))
         self.ensemble_push = float(ensemble_push)
         self.used: set[int] = set()
+        self.notes_in_bar = 0
+        self.max_notes_per_bar = 200
 
         self.palette = list(instruments) if instruments else None
         if self.palette:
@@ -151,6 +153,7 @@ class GMSteerer:
         s = ID2TOK.get(tok_id, "")
         if s == "BAR":
             self.bar += 1; self.pos = 0; self.cur_prog = None
+            self.notes_in_bar = 0
         elif s == "INST_DRUM":
             self.cur_prog = DRUM_PROGRAM; self.pos = 0
             self.used.add(DRUM_PROGRAM)
@@ -160,6 +163,7 @@ class GMSteerer:
         elif s.startswith("POS_"):
             self.pos = int(s[4:])
         elif s.startswith("PITCH_"):
+            self.notes_in_bar += 1
             self.memory.setdefault((self.cur_prog, self.bar, self.pos),
                                    []).append(int(s[6:]))
 
@@ -220,6 +224,12 @@ class GMSteerer:
             # 係数を強くしすぎると1小節に音を詰め込みすぎる。
             # 学習データは1小節33音程度で、3.0では倍以上になった。
             logits[:, BAR_ID] -= self.dynamics * 1.5 * (t - 0.5) * 2
+
+        # 安全弁: 1小節に詰め込みすぎたら、逆に小節を閉じさせる。
+        # 密度の抑制とEOS禁止が重なると、モデルが小節を閉じられないまま
+        # 音を出し続けることがある (実際に2小節へ1470音入った)。
+        if self.notes_in_bar > self.max_notes_per_bar:
+            logits[:, BAR_ID] += 6.0
 
         # 4. 構造 (同じパートの N小節前・同じ拍 を参照)
         if self.structure_strength > 0 and prog is not None:

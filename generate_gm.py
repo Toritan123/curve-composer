@@ -20,6 +20,7 @@ import os
 import numpy as np
 import torch
 
+from src.checkpoints import load_checkpoint
 from src.model import GPT, GPTConfig
 from src.render_engine import render as render_audio
 from src.steering import CURVE_SHAPES, make_curve, tension_to_density, tension_to_register
@@ -48,7 +49,7 @@ def main():
         epilog=__doc__)
     ap.add_argument("--n", type=int, default=2, help="生成する曲数")
     ap.add_argument("--bars", type=int, default=32)
-    ap.add_argument("--ckpt", default="checkpoints/model.pt")
+    ap.add_argument("--ckpt", default="checkpoints/model_gm.pt")
     ap.add_argument("--out", default="output")
     ap.add_argument("--seed", type=int, default=None)
     ap.add_argument("--device", default="auto",
@@ -94,20 +95,24 @@ def main():
     a.add_argument("--no_wav", action="store_true")
     args = ap.parse_args()
 
-    if not os.path.exists(args.ckpt):
-        raise SystemExit(f"[!] {args.ckpt} がありません。train.py を実行してください。")
-
     device = ("cuda" if torch.cuda.is_available() else "cpu") \
         if args.device == "auto" else args.device
-    ck = torch.load(args.ckpt, map_location=device)
+    ck = load_checkpoint(args.ckpt, "gm", device)
     model = GPT(GPTConfig(**ck["cfg"])).to(device)
     model.load_state_dict(ck["model"])
     model.eval()
     print(f"モデル: {args.ckpt} ({ck.get('iter','?')}反復"
           + (f", val {ck['val_loss']:.4f}" if ck.get("val_loss") else "") + ")")
 
-    palette = parse_instruments(args.instruments)
-    print(f"編成: {', '.join(program_name(p) for p in palette)}")
+    # 続きを書かせるときは、指定がなければ元曲の楽器をそのまま使う。
+    # 元曲に無い楽器で編成を固定すると、手がかりに出てくる楽器が
+    # 禁止された状態になり、モデルが小節を閉じられなくなる。
+    palette = None
+    if args.continue_from and args.instruments == ap.get_default("instruments"):
+        palette = None      # 後で元MIDIから決める
+    else:
+        palette = parse_instruments(args.instruments)
+        print(f"編成: {', '.join(program_name(p) for p in palette)}")
 
     curve = make_curve(args.curve, args.bars)
     track_curves = {}
@@ -127,7 +132,7 @@ def main():
     if args.continue_from:
         if not os.path.exists(args.continue_from):
             raise SystemExit(f"[!] {args.continue_from} がありません")
-        src = encode_midi(args.continue_from, max_tracks=len(palette) or 5)
+        src = encode_midi(args.continue_from, max_tracks=len(palette) if palette else 5)
         if not src:
             raise SystemExit(f"[!] {args.continue_from} を読み取れませんでした")
         bars_at = [i for i, t in enumerate(src) if t == BAR_ID]
@@ -139,6 +144,10 @@ def main():
         n0, b0, pr = summary(seed_ids)
         print(f"手がかり: {os.path.basename(args.continue_from)} の末尾 "
               f"{b0}小節 {n0}音 ({', '.join(program_name(p) for p in pr)})")
+        if palette is None:
+            palette = pr or [0]
+            print(f"編成: 元曲から引き継ぎ "
+                  f"({', '.join(program_name(p) for p in palette)})")
 
     os.makedirs(args.out, exist_ok=True)
     if args.seed is not None:

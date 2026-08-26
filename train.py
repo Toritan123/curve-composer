@@ -205,10 +205,11 @@ def main():
             if vl < best:
                 best = vl
                 torch.save({"model": model.state_dict(), "cfg": cfg.to_dict(),
-                            "iter": it + 1, "val_loss": vl}, CKPT_BEST)
+                            "iter": it + 1, "val_loss": vl,
+                            "mode": meta.get("mode", "piano")}, CKPT_BEST)
             torch.save({"model": model.state_dict(), "opt": opt.state_dict(),
-                        "cfg": cfg.to_dict(), "iter": it + 1, "best": best},
-                       CKPT_LAST)
+                        "cfg": cfg.to_dict(), "iter": it + 1, "best": best,
+                        "mode": meta.get("mode", "piano")}, CKPT_LAST)
 
     print(f"\n[✓] 学習完了  最良 val loss = {best:.4f}  "
           f"(パープレキシティ {math.exp(best):.2f})")

@@ -19,6 +19,7 @@ import os
 import numpy as np
 import torch
 
+from src.checkpoints import load_checkpoint
 from src.model import GPT, GPTConfig
 from src.steering import (MusicSteerer, describe_key, make_curve, CURVE_SHAPES,
                           tension_to_density, tension_to_register)
@@ -29,7 +30,7 @@ from src.tokenizer import (
     PITCH_ID_MAX, PITCH_ID_MIN, REG_IDS, decode_tokens, tokens_to_notes_summary,
 )
 
-CKPT = "checkpoints/model.pt"
+CKPT = "checkpoints/model_piano.pt"
 NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
 
 
@@ -105,11 +106,8 @@ def main():
 
     args = ap.parse_args()
 
-    if not os.path.exists(args.ckpt):
-        raise SystemExit(f"[!] {args.ckpt} がありません。先に train.py を実行してください。")
-
     device = get_device(args.device)
-    ck = torch.load(args.ckpt, map_location=device)
+    ck = load_checkpoint(args.ckpt, "piano", device)
     model = GPT(GPTConfig(**ck["cfg"])).to(device)
     model.load_state_dict(ck["model"])
     model.eval()

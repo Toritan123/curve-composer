@@ -2,9 +2,11 @@
 
 **You draw the shape of the music. A small GPT fills in the notes.**
 
-A from-scratch symbolic music generator that trains on an 8GB MacBook and turns
-MIDI into audio with **no soundfont, no fluidsynth, no external audio library** —
-just NumPy.
+A from-scratch symbolic music generator that trains on an 8GB MacBook. Two
+models: one flattens everything to a single instrument, one writes full General
+MIDI arrangements. It renders through fluidsynth when you have a SoundFont, and
+**through its own NumPy synthesizer when you don't** — so it makes sound on a
+machine with nothing installed.
 
 ```bash
 # "Start quiet, peak in the middle, settle at the end" — in A minor
@@ -93,8 +95,10 @@ python3.11 -m venv .venv
 No GPU required. Training uses Apple MPS when available; generation defaults to
 CPU because per-step GPU synchronization makes MPS slower for a model this size.
 
-Don't want to train? Grab `model.pt` from
-[Releases](../../releases) and drop it in `checkpoints/`.
+Don't want to train? Grab the weights from [Releases](../../releases) and drop
+them in `checkpoints/` — `model_piano.pt` for `generate.py`, `model_gm.pt` for
+`generate_gm.py`. Loading the wrong one is caught with a clear message rather
+than quietly producing nonsense.
 
 Want to hear it first? [`examples/`](examples/) has generated MIDI and an MP3.
 
@@ -175,6 +179,60 @@ does not dictate it.
 
 ---
 
+## General MIDI mode
+
+The piano model flattens every part into one stream. GM mode keeps the
+arrangement: all 128 programs plus drums, as separate parts.
+
+```bash
+python download_data.py lakh              # 17k real GM files
+python prepare_data.py --dir data/midi/lakh --mode gm --limit 3000
+python train.py --block_size 1024 --batch_size 2 --accum 4 --iters 4000
+python generate_gm.py --instruments band --key F --curve song
+```
+
+**Trained model**: 11.2M parameters on 2954 Lakh songs (48.6M tokens), 4000
+steps, ~2.4h on an M1. Validation loss **0.8800**, next-token accuracy 68.2%.
+
+### Lock the ensemble
+
+Declare who plays; everything else is banned at decode time.
+
+```bash
+python generate_gm.py --instruments pianotrio      # piano + bass + drums
+python generate_gm.py --instruments "0,33,drums"   # by GM program number
+```
+
+Presets: `piano pianotrio band rock strings orchestra synth jazz`
+
+### Give each part its own arc
+
+```bash
+python generate_gm.py --instruments band --curve arch \
+    --track-curve drums=flat --track-curve bass=build
+```
+
+Drums hold steady, bass builds toward the end, everything else follows the
+arch. Each part gets its own curve at decode time — no retraining, and no
+single global condition.
+
+### Continue your own MIDI
+
+```bash
+python generate_gm.py --continue-from mysong.mid --context-bars 8 --bars 16
+```
+
+It reads the last bars of your file and writes what comes next, keeping your
+file's own instruments unless you override `--instruments`.
+
+### What GM mode costs
+
+A multi-track bar is ~164 tokens, so a 1024-token context holds about 6.5
+bars. That is one phrase, not one song. Long-range shape comes from the curve
+and the self-similarity bias, not from context length.
+
+---
+
 ## Command reference
 
 | Script | What it does |
@@ -184,6 +242,7 @@ does not dictate it.
 | `train.py` | Train the model (`--resume` supported) |
 | `generate.py` | Compose → `.mid` + `.wav` |
 | `render.py` | Any MIDI → WAV |
+| `generate_gm.py` | GM multi-track: ensemble lock, per-track curves, continuation |
 | `evaluate.py` | Measure the steering effects |
 | `tests/test_pipeline.py` | Self-test, no pytest needed |
 
@@ -208,8 +267,8 @@ Useful `generate.py` flags:
 
 - **It writes phrases, not songs.** 32 bars of coherent material is realistic;
   it has no notion of verse/chorus form beyond what the curve imposes.
-- **Piano-shaped output.** All tracks are flattened into one instrument stream,
-  so it arranges like a pianist, not a band.
+- **Two models, two shapes.** The piano model flattens everything into one
+  stream; GM mode keeps the parts but only sees ~6.5 bars at a time.
 - **Trained on 909 songs.** That is small. Expect pop-adjacent idioms and
   occasional cliché.
 - **The synthesizer is a synthesizer**, not a sampled piano. It sounds clean and
@@ -234,8 +293,9 @@ that any model you train inherits those terms.
 
 **曲の「形」を指定すると、小さなGPTが音符で埋める作曲AI。**
 
-MIDIを学習して作曲し、**サウンドフォントもfluidsynthも使わず**NumPyだけで
-音声(WAV)まで書き出します。8GBのM1 Macで学習からWAV生成まで完結します。
+8GBのM1 Macで学習から音声出力まで完結します。単一楽器版とGMマルチトラック版の
+2モデルがあり、サウンドフォントがあればfluidsynthで、**無ければ自前のNumPy製
+シンセで**鳴らします。何も入っていない環境でも音が出ます。
 
 ```bash
 # 「静かに始まり、中盤で最高潮、最後に鎮まる」構成をAマイナーで
@@ -295,8 +355,9 @@ python3.11 -m venv .venv
 ./.venv/bin/python generate.py --n 3   # .mid と .wav を出力
 ```
 
-学習済みモデルは [Releases](../../releases) から入手して
-`checkpoints/` に置けば、学習を飛ばせます。
+学習済みモデルは [Releases](../../releases) から入手して `checkpoints/` に
+置けば、学習を飛ばせます (ピアノ版 `model_piano.pt` / GM版 `model_gm.pt`)。
+取り違えて読み込んだ場合は、無意味な曲が出る前にエラーで止まります。
 生成例は [`examples/`](examples/) にMIDIとMP3で置いてあります。
 
 ## 仕組み
@@ -363,12 +424,66 @@ M1 MacBook Air(8GB)で約2.4時間。検証loss **1.4811**、パープレキシ�
 8小節に1度しか現れず、小節を閉じるトークンへの介入も強めすぎると音の壁になります。
 カーブは曲の輪郭を整えますが、支配はしません。
 
+---
+
+## GMマルチトラック
+
+ピアノ版は全パートを1本に潰しますが、GMモードは編成をそのまま扱います。
+128音色すべてとドラムを、別々のパートとして生成します。
+
+```bash
+python download_data.py lakh              # 実GM 17,000曲
+python prepare_data.py --dir data/midi/lakh --mode gm --limit 3000
+python train.py --block_size 1024 --batch_size 2 --accum 4 --iters 4000
+python generate_gm.py --instruments band --key F --curve song
+```
+
+**学習済みモデル**: 11.2Mパラメータ、Lakh 2,954曲(4,860万トークン)、
+4000ステップ、M1で約2.4時間。検証loss **0.8800**、次トークン的中率68.2%。
+
+### 編成を固定する
+
+使う楽器を宣言すると、それ以外は生成時に禁止されます。
+
+```bash
+python generate_gm.py --instruments pianotrio      # ピアノ+ベース+ドラム
+python generate_gm.py --instruments "0,33,drums"   # GM program番号で直接
+```
+
+プリセット: `piano pianotrio band rock strings orchestra synth jazz`
+
+### パートごとに別の起伏を与える
+
+```bash
+python generate_gm.py --instruments band --curve arch \
+    --track-curve drums=flat --track-curve bass=build
+```
+
+ドラムは一定、ベースは終盤で盛り上がり、残りは山なり。
+**楽器ごとに別のカーブを生成時に効かせられます**。再学習は不要で、
+曲全体に1つの条件を与えるだけの方式とはここが違います。
+
+### 自分の曲の続きを書かせる
+
+```bash
+python generate_gm.py --continue-from mysong.mid --context-bars 8 --bars 16
+```
+
+元ファイルの末尾を読んで続きを書きます。`--instruments` を省略すれば
+元曲の楽器編成をそのまま引き継ぎます。
+
+### GMモードの代償
+
+マルチトラックは1小節あたり約164トークンあり、文脈1024では**約6.5小節**しか
+入りません。1フレーズ分であって、1曲分ではありません。長い構成は文脈ではなく
+カーブと自己相似バイアスで作ります。
+
 ## 正直な限界
 
 - **作れるのは「曲」ではなく「フレーズ」**。32小節程度が現実的で、
   カーブが与える以上のAメロ/サビ構造は持ちません。
-- **ピアノ的な出力**。全パートを1つの流れに統合しているため、
-  バンド編成ではなくピアニストのような書き方になります。
+- **モデルは2種類**。ピアノ版は全パートを1本に潰し、GM版は編成を保ちますが
+  一度に見えるのは約6.5小節です。
 - **学習は909曲のみ**。決して多くはなく、ポップス寄りの手癖が出ます。
 - **シンセはシンセ**です。生ピアノのサンプリング音源ではありません。
 - **研究上の新規性を主張するものではありません**。制約付きデコード、REMI、

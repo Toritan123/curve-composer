@@ -11,6 +11,7 @@ import argparse
 import io
 import os
 import sys
+import tarfile
 import urllib.request
 import zipfile
 
@@ -22,6 +23,14 @@ DATASETS = {
         "desc": "909曲のポップス(ピアノ編曲). 調性が明確で学習しやすい (約47MB)",
         "skip": lambda name: "/versions/" in name or "-v" in os.path.basename(name),
         "home": "https://github.com/music-x-lab/POP909-Dataset",
+    },
+    "lakh": {
+        "url": "http://hog.ee.columbia.edu/craffel/lmd/clean_midi.tar.gz",
+        "inner": "",
+        "dest": "data/midi/lakh",
+        "desc": "実GMマルチトラック 17,256曲. GMモードの学習用 (約223MB)",
+        "skip": lambda name: False,
+        "home": "https://colinraffel.com/projects/lmd/",
     },
     "maestro": {
         "url": "https://storage.googleapis.com/magentadata/datasets/maestro/v3.0.0/maestro-v3.0.0-midi.zip",
@@ -41,10 +50,13 @@ def human(n):
 def download(name: str, force: bool = False):
     ds = DATASETS[name]
     dest = ds["dest"]
-    if os.path.isdir(dest) and os.listdir(dest) and not force:
-        n = len([f for f in os.listdir(dest) if f.lower().endswith((".mid", ".midi"))])
-        print(f"[i] {dest} に既に {n} 曲あります (--force で再取得)")
-        return dest
+    if os.path.isdir(dest) and not force:
+        # サブフォルダも数える (Lakhは曲名フォルダに分かれている)
+        n = sum(1 for _, _, fs in os.walk(dest)
+                for f in fs if f.lower().endswith((".mid", ".midi")))
+        if n:
+            print(f"[i] {dest} に既に {n} 曲あります (--force で再取得)")
+            return dest
 
     print(f"{name} を取得します: {ds['desc']}")
     print(f"  配布元: {ds['home']}")
@@ -66,20 +78,41 @@ def download(name: str, force: bool = False):
     print()
 
     os.makedirs(dest, exist_ok=True)
+    buf.seek(0)
     n = 0
-    with zipfile.ZipFile(buf) as z:
-        for info in z.infolist():
-            nm = info.filename
-            if not nm.lower().endswith((".mid", ".midi")):
-                continue
-            if ds["inner"] and not nm.startswith(ds["inner"]):
-                continue
-            if ds["skip"](nm):
-                continue
-            out = os.path.join(dest, os.path.basename(nm))
-            with z.open(info) as src, open(out, "wb") as dst:
-                dst.write(src.read())
-            n += 1
+
+    def want(nm):
+        if not nm.lower().endswith((".mid", ".midi")):
+            return False
+        if ds["inner"] and not nm.startswith(ds["inner"]):
+            return False
+        return not ds["skip"](nm)
+
+    if ds["url"].endswith((".tar.gz", ".tgz")):
+        # 曲名フォルダごと展開する (同名ファイルの衝突を避けるため)
+        with tarfile.open(fileobj=buf, mode="r:gz") as tf:
+            for m in tf:
+                if not m.isfile() or not want(m.name):
+                    continue
+                parts = m.name.split("/")
+                sub = parts[-2] if len(parts) > 1 else ""
+                outdir = os.path.join(dest, sub)
+                os.makedirs(outdir, exist_ok=True)
+                src = tf.extractfile(m)
+                if src is None:
+                    continue
+                with open(os.path.join(outdir, parts[-1]), "wb") as dst:
+                    dst.write(src.read())
+                n += 1
+    else:
+        with zipfile.ZipFile(buf) as z:
+            for info in z.infolist():
+                if not want(info.filename):
+                    continue
+                out = os.path.join(dest, os.path.basename(info.filename))
+                with z.open(info) as src, open(out, "wb") as dst:
+                    dst.write(src.read())
+                n += 1
     print(f"[✓] {n} 曲を {dest}/ に展開しました")
     print(f"    次は: ./.venv/bin/python prepare_data.py")
     return dest
