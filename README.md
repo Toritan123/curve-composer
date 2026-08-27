@@ -510,6 +510,30 @@ python generate_gm.py --continue-from mysong.mid --context-bars 8 --bars 16
 元ファイルの末尾を読んで続きを書きます。`--instruments` を省略すれば
 元曲の楽器編成をそのまま引き継ぎます。
 
+### パートだけを書き直す
+
+```bash
+python infill.py mysong.mid --track bass          # ベースだけ書き直す
+python infill.py mysong.mid --track drums --n 3   # ドラムの案を3つ出す
+python infill.py mysong.mid --track bass --to 34  # 別の音色に差し替える
+python infill.py mysong.mid --add strings         # 無いパートを足す
+```
+
+**他のパートは1音も変わりません。** 出力は全パート入りのMIDIなので、
+差し替えた結果をそのまま曲の中で聴けます。
+
+左から右へ読むモデルでこれができるのは、トークンの並べ方のおかげです。
+1小節は「楽器ごとにまとめ、program番号の昇順」に並んでいるので、
+
+```
+BAR  INST_0 …ピアノ…  INST_33 …ベース…  INST_DRUM …ドラム…
+                      ^^^^^^^^^^^^^^^ ここだけ作り直す
+```
+
+「BAR + ピアノ」までを文脈として渡し、`INST_33` に続く部分を生成させれば
+よいだけです。学習時とまったく同じ並びなので、**インフィリング専用の
+学習は要りません**。自分より後ろのパートが見えないのも学習時と同じ条件です。
+
 ### 自分のコレクションに合わせる
 
 公開している重みはLakh由来なので、知っているのは主に洋楽のポップ/ロックです。

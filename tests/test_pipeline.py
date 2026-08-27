@@ -443,6 +443,88 @@ def test_ensemble_lock():
     check("同じ楽器が1小節に二度出ない", dup_ok)
 
 
+def test_infill():
+    """パート差し替え: 他のパートが1音も変わらないこと."""
+    print("\n[パート差し替え]")
+    from src.infill import build_song, drop_track, parse_song, replace_track
+    from src.tokenizer_gm import (
+        BAR_ID as B, BOS as GB, DUR_IDS as D, EOS as GE, INST_IDS as I,
+        KEY_IDS as K, MODE_IDS as M, DENS_IDS as DN, REG_IDS as R,
+        PITCH_IDS as P, POS_IDS as PS, VEL_IDS as V, DRUM_PROGRAM,
+    )
+
+    def track(prog, pitches, base=0):
+        out = [I[prog if prog < DRUM_PROGRAM else 128]]
+        for j, pit in enumerate(pitches):
+            out += [PS[base + j * 2], P[pit], D[3], V[4]]
+        return out
+
+    ids = [GB, K[0], M[0], DN[1], R[1]]
+    for bar in range(4):
+        ids.append(B)
+        ids += track(0, [60, 64, 67])
+        ids += track(33, [36, 43])
+        ids += track(DRUM_PROGRAM, [36, 38, 42])
+    ids.append(GE)
+
+    head, bars = parse_song(ids)
+    check("小節に分解できる", len(bars) == 4, f"{len(bars)}小節")
+    check("小節ごとに3パート取れる",
+          all(set(b["tracks"]) == {0, 33, DRUM_PROGRAM} for b in bars))
+    check("分解して組み直すと元に戻る", build_song(head, bars) == ids)
+    check("制御トークンが小節に付いて残る", bars[0]["ctrl"] == [K[0], M[0], DN[1], R[1]])
+
+    removed = drop_track(ids, 33)
+    check("パートを取り除ける",
+          all(33 not in b["tracks"] for b in parse_song(removed)[1]))
+    check("取り除いても他のパートは残る",
+          all(set(b["tracks"]) == {0, DRUM_PROGRAM} for b in parse_song(removed)[1]))
+
+    # 小さなモデルで実際に差し替えてみる (中身の良し悪しではなく、
+    # 他のパートが1音も変わらないことを見る)
+    from src.model import GPT, GPTConfig
+    from src.tokenizer_gm import VOCAB_SIZE as GM_VOCAB
+    torch.manual_seed(0)
+    m = GPT(GPTConfig(vocab_size=GM_VOCAB, block_size=256, n_layer=2,
+                      n_head=2, n_embd=64, dropout=0.0))
+    out = replace_track(m, ids, 33, key=0, is_minor=False, temperature=1.0,
+                        top_k=20, scale_strength=1.0)
+    check("差し替えた列が返る", out is not None and len(out) > 10)
+
+    a, b2 = parse_song(ids)[1], parse_song(out)[1]
+    check("小節数が変わらない", len(a) == len(b2), f"{len(a)} -> {len(b2)}")
+    same = all(a[i]["tracks"].get(p) == b2[i]["tracks"].get(p)
+               for i in range(len(a)) for p in (0, DRUM_PROGRAM))
+    check("他のパートが1音も変わらない", same)
+    changed = any(a[i]["tracks"].get(33) != b2[i]["tracks"].get(33)
+                  for i in range(len(a)))
+    check("対象のパートは書き換わる", changed)
+
+    # 生成されたパートが文法を守っているか。
+    # VEL の次は POS (位置を進める) と PITCH (同じ位置に重ねる=和音) の両方が正しい。
+    allowed = {"POS": {"PITCH"}, "PITCH": {"DUR"}, "DUR": {"VEL"},
+               "VEL": {"POS", "PITCH"}, "START": {"POS"}}
+    ok_order, ok_pos = True, True
+    for bar in b2:
+        body = bar["tracks"].get(33, [])
+        prev, last = "START", -1
+        for t in body:
+            kind = ("POS" if t in set(PS) else "PITCH" if t in set(P)
+                    else "DUR" if t in set(D) else "VEL" if t in set(V)
+                    else "?")
+            if kind not in allowed[prev]:
+                ok_order = False
+            if kind == "POS":
+                if PS.index(t) <= last:
+                    ok_pos = False
+                last = PS.index(t)
+            prev = kind
+        if body and prev != "VEL":
+            ok_order = False       # 音の途中で終わっている
+    check("POS->PITCH->DUR->VEL の順を守る", ok_order)
+    check("POSが小節内で単調増加する", ok_pos)
+
+
 def main():
     print("=" * 56)
     print("midi-music-ai セルフテスト")
@@ -455,6 +537,7 @@ def main():
     test_gm()
     test_no_stuck_notes()
     test_ensemble_lock()
+    test_infill()
     print("\n" + "=" * 56)
     print(f"結果: {len(PASS)} 成功 / {len(FAIL)} 失敗")
     if FAIL:
