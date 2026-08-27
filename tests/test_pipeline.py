@@ -501,9 +501,13 @@ def test_infill():
     check("対象のパートは書き換わる", changed)
 
     # 生成されたパートが文法を守っているか。
-    # VEL の次は POS (位置を進める) と PITCH (同じ位置に重ねる=和音) の両方が正しい。
-    allowed = {"POS": {"PITCH"}, "PITCH": {"DUR"}, "DUR": {"VEL"},
-               "VEL": {"POS", "PITCH"}, "START": {"POS"}}
+    # DUR と VEL は変化したときだけ置かれるので、音のあとは
+    # 長さ・強さ・次の音のどれが来てもよい。
+    allowed = {"START": {"POS"},
+               "POS": {"PITCH"},
+               "PITCH": {"DUR", "VEL", "POS", "PITCH"},
+               "DUR": {"VEL", "POS", "PITCH"},
+               "VEL": {"POS", "PITCH"}}
     ok_order, ok_pos = True, True
     for bar in b2:
         body = bar["tracks"].get(33, [])
@@ -519,10 +523,67 @@ def test_infill():
                     ok_pos = False
                 last = PS.index(t)
             prev = kind
-        if body and prev != "VEL":
-            ok_order = False       # 音の途中で終わっている
-    check("POS->PITCH->DUR->VEL の順を守る", ok_order)
+        if body and prev == "POS":
+            ok_order = False       # POSだけ置いて音が来ていない
+    check("トークンの並びの規則を守る", ok_order)
     check("POSが小節内で単調増加する", ok_pos)
+
+
+def test_compact_tokens():
+    """DUR/VELの省略: 短くなること、そして音が変わらないこと."""
+    print("\n[トークンの圧縮]")
+    import pretty_midi
+    from src.tokenizer_gm import (
+        DUR_IDS, VEL_IDS, decode_tokens as gm_decode,
+        encode_midi as gm_encode, summary as gm_summary,
+    )
+
+    with tempfile.TemporaryDirectory() as d:
+        # 長さも強さも一定のパート (省略が最大に効く) と、
+        # 音ごとに変わるパート (省略が効かない) を両方入れる
+        pm = pretty_midi.PrettyMIDI(initial_tempo=120)
+        flat = pretty_midi.Instrument(program=33)
+        t = 0.0
+        for i in range(48):
+            flat.notes.append(pretty_midi.Note(90, 36 + (i % 3), t, t + 0.25))
+            t += 0.25
+        vary = pretty_midi.Instrument(program=0)
+        t = 0.0
+        for i in range(48):
+            vary.notes.append(pretty_midi.Note(
+                40 + (i % 8) * 10, 60 + (i % 5), t, t + 0.25 * (1 + i % 4)))
+            t += 0.25
+        pm.instruments += [flat, vary]
+        src = os.path.join(d, "c.mid")
+        pm.write(src)
+
+        ids = gm_encode(src, max_tracks=4)
+        n, bars, progs = gm_summary(ids)
+        n_dur = sum(1 for t_ in ids if t_ in set(DUR_IDS))
+        n_vel = sum(1 for t_ in ids if t_ in set(VEL_IDS))
+        check("DURが音数より少ない (省略が効いている)", n_dur < n,
+              f"{n_dur}個 / {n}音")
+        check("VELが音数より少ない", n_vel < n, f"{n_vel}個 / {n}音")
+        check("省略しなければ4トークン/音のはずが短い", len(ids) < n * 4,
+              f"{len(ids)}トークン / {n}音")
+
+        out = gm_decode(ids, os.path.join(d, "c_out.mid"), bpm=120)
+        back = pretty_midi.PrettyMIDI(out)
+        a = {(i.program, i.is_drum): sorted(
+                (round(x.start, 4), x.pitch, round(x.end - x.start, 4))
+                for x in i.notes) for i in pm.instruments}
+        b = {(i.program, i.is_drum): sorted(
+                (round(x.start, 4), x.pitch, round(x.end - x.start, 4))
+                for x in i.notes) for i in back.instruments}
+        check("往復でパート構成が保たれる", set(a) == set(b),
+              f"{sorted(a)} -> {sorted(b)}")
+        same = all(len(a[k]) == len(b[k]) for k in a if k in b)
+        check("往復で音数が保たれる", same,
+              f"{[len(v) for v in a.values()]} -> {[len(v) for v in b.values()]}")
+        # 長さが引き継がれているか (省略した音が既定値1に潰れていないこと)
+        durs = {round(x.end - x.start, 3) for i in back.instruments
+                for x in i.notes}
+        check("音の長さが1種類に潰れていない", len(durs) > 1, f"{sorted(durs)}")
 
 
 def main():
@@ -538,6 +599,7 @@ def main():
     test_no_stuck_notes()
     test_ensemble_lock()
     test_infill()
+    test_compact_tokens()
     print("\n" + "=" * 56)
     print(f"結果: {len(PASS)} 成功 / {len(FAIL)} 失敗")
     if FAIL:

@@ -16,8 +16,8 @@
 
 ■ 生成中に守らせる文法
 
-  POS -> PITCH -> DUR -> VEL の順、POS は小節内で単調増加 (学習データが
-  そう並んでいる)。
+  POS -> PITCH の順、DUR と VEL は音のあとに任意で付く (変化したときだけ
+  置かれるため)。POS は小節内で単調増加 (学習データがそう並んでいる)。
 
   パートの終わりは「次の楽器トークン、または BAR」で判定する。
   楽器トークンを全部禁止して BAR だけを出口にすると、学習時に
@@ -107,7 +107,7 @@ class _TrackFn:
         self.is_drum = target >= DRUM_PROGRAM
         self.scale_strength = float(scale_strength)
         self.last_pos = -1
-        self.expect = "POS"      # INST の直後は必ず POS
+        self.state = "START"     # INST の直後は必ず POS
         self.n_notes = 0
         self.max_notes = 64
 
@@ -138,14 +138,14 @@ class _TrackFn:
         t = int(tok_id)
         if t in _POS_SET:
             self.last_pos = POS_IDS.index(t)
-            self.expect = "PITCH"
+            self.state = "AFTER_POS"
         elif t in _PITCH_SET:
             self.n_notes += 1
-            self.expect = "DUR"
+            self.state = "AFTER_PITCH"
         elif t in _DUR_SET:
-            self.expect = "VEL"
+            self.state = "AFTER_DUR"
         elif t in _VEL_SET:
-            self.expect = "ANY"      # 次は POS か BAR (= パートの終わり)
+            self.state = "AFTER_VEL"
 
     def __call__(self, logits, idx, step):
         logits = logits.clone()
@@ -155,42 +155,46 @@ class _TrackFn:
         logits[:, self.ctrl_arr] = -float("inf")
         logits[:, EOS] = -float("inf")
 
-        if self.expect == "ANY":
-            if self.n_notes >= self.max_notes:
-                forced = torch.full_like(logits, -float("inf"))
-                forced[:, BAR_ID] = 0.0
-                return forced
-            # VEL の次に来られるのは、位置を進める POS、同じ位置に重ねる
-            # PITCH (和音)、そしてパートの終わり (BAR / 後ろの楽器) だけ。
-            # DUR と VEL をここで許すと、音符の途中から始まる列ができる。
-            mask = torch.full_like(logits, -float("inf"))
-            mask[:, self.groups["POS"]] = 0.0
-            mask[:, self.groups["PITCH"]] = 0.0
-            mask[:, BAR_ID] = 0.0
-            if len(self.stop_inst):
-                mask[:, self.stop_inst] = 0.0
-            logits = logits + mask
-        else:
-            # 音の途中では終わらせない (PITCH に DUR/VEL が付かない形を防ぐ)
-            logits[:, BAR_ID] = -float("inf")
-            logits[:, self.inst_arr] = -float("inf")
-            keep = self.groups[self.expect]
-            mask = torch.full_like(logits, -float("inf"))
-            mask[:, keep] = 0.0
-            logits = logits + mask
+        allow = _ALLOWED[self.state]
+        can_end = "END" in allow
+        if can_end and self.n_notes >= self.max_notes:
+            forced = torch.full_like(logits, -float("inf"))
+            forced[:, BAR_ID] = 0.0
+            return forced
+
+        mask = torch.full_like(logits, -float("inf"))
+        for g in allow:
+            if g == "END":
+                mask[:, BAR_ID] = 0.0
+                if len(self.stop_inst):
+                    mask[:, self.stop_inst] = 0.0
+            else:
+                mask[:, self.groups[g]] = 0.0
+        logits = logits + mask
 
         # POS は小節内で単調増加 (学習データがそう並んでいる)
-        if self.expect in ("POS", "ANY") and self.last_pos >= 0:
+        if "POS" in allow and self.last_pos >= 0:
             logits[:, self.pos_arr[:self.last_pos + 1]] = -float("inf")
 
         # 調性の制約 (ドラムは音高が打楽器の種類なので対象外)
-        if self.expect == "PITCH" and not self.is_drum \
+        if "PITCH" in allow and not self.is_drum \
                 and self.scale_strength > 0 and len(self.out_pitch):
             if self.scale_strength >= 0.999:
                 logits[:, self.out_pitch] = -float("inf")
             else:
                 logits[:, self.out_pitch] -= 12.0 * self.scale_strength
         return logits
+
+
+# 状態ごとに置けるトークンの種類。DUR と VEL は任意なので、
+# 音のあとは「長さ」「強さ」「次の音」「パートの終わり」のどれでもよい。
+_ALLOWED = {
+    "START":       {"POS"},
+    "AFTER_POS":   {"PITCH"},
+    "AFTER_PITCH": {"DUR", "VEL", "POS", "PITCH", "END"},
+    "AFTER_DUR":   {"VEL", "POS", "PITCH", "END"},
+    "AFTER_VEL":   {"POS", "PITCH", "END"},
+}
 
 
 def replace_track(model, ids, target: int, *, key: int = 0,
@@ -241,8 +245,10 @@ def replace_track(model, ids, target: int, *, key: int = 0,
                                  top_p=top_p, eos_id=None,
                                  logit_fn=fn, callback=stop)
             del gen
-            # 途中で切れた音 (PITCH に DUR/VEL が付いていない) は捨てる
-            while body and body[-1] not in _VEL_SET:
+            # DUR/VEL は任意なので、PITCH で終わっていれば音は完結している。
+            # 中途半端なのは「POS だけ置いて音が来ていない」場合だけ
+            # (上限に達して打ち切られたとき)。それは捨てる。
+            while body and body[-1] in _POS_SET:
                 body.pop()
             if body:
                 out.append(inst_token(target))

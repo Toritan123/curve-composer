@@ -17,6 +17,7 @@ import glob
 import json
 import os
 import random
+import time
 from multiprocessing import Pool
 
 import numpy as np
@@ -28,15 +29,23 @@ _MAX_TRACKS = 5
 
 
 def _encode_one(path):
-    """1ファイルをトークン化する (プロセスプールから呼ばれる)."""
+    """
+    1ファイルをトークン化する (プロセスプールから呼ばれる).
+
+    親プロセスに渡す前に int16 の配列にしておく。Pythonのリストのまま
+    返すと1トークンあたり8バイトのポインタを持つことになり、
+    4万曲では数GBになってメモリが足りなくなる。
+    """
     try:
         if _MODE == "gm":
             from src.tokenizer_gm import encode_midi as enc
-            return path, enc(path, max_tracks=_MAX_TRACKS)
-        from src.tokenizer import encode_midi as enc
-        return path, enc(path)
+            ids = enc(path, max_tracks=_MAX_TRACKS)
+        else:
+            from src.tokenizer import encode_midi as enc
+            ids = enc(path)
     except Exception:
-        return path, []
+        ids = []
+    return np.asarray(ids, dtype=np.int16)
 
 
 def _init_worker(mode, max_tracks):
@@ -77,12 +86,26 @@ def main():
 
     print(f"{len(paths)} 個のMIDIを {args.workers} プロセスで変換します "
           f"(mode={args.mode})…")
+    songs, skipped, done, tokens = [], 0, 0, 0
+    shortest, longest = 1 << 30, 0
+    t0 = time.time()
     with Pool(args.workers, initializer=_init_worker,
               initargs=(args.mode, args.max_tracks)) as pool:
-        results = pool.map(_encode_one, paths, chunksize=8)
-
-    songs = [ids for _, ids in results if len(ids) > 32]
-    skipped = len(results) - len(songs)
+        # imap で1曲ずつ受け取る。map だと全曲ぶんを一度に抱えることになる。
+        for ids in pool.imap_unordered(_encode_one, paths, chunksize=8):
+            done += 1
+            if ids.size > 32:
+                songs.append(ids)
+                tokens += ids.size
+                shortest = min(shortest, int(ids.size))
+                longest = max(longest, int(ids.size))
+            else:
+                skipped += 1
+            if done % 2000 == 0 or done == len(paths):
+                el = time.time() - t0
+                eta = el / done * (len(paths) - done)
+                print(f"  {done:6d}/{len(paths)}  {tokens/1e6:6.1f}Mトークン  "
+                      f"経過{el/60:5.1f}分 残り{eta/60:5.1f}分", flush=True)
     if not songs:
         print("[!] 有効な曲がありませんでした。")
         return
@@ -92,8 +115,16 @@ def main():
     n_val = max(1, int(len(songs) * args.val_frac))
     val_songs, train_songs = songs[:n_val], songs[n_val:]
 
-    train = np.concatenate([np.asarray(s, dtype=np.int16) for s in train_songs])
-    val = np.concatenate([np.asarray(s, dtype=np.int16) for s in val_songs])
+    # 曲数は連結する前に控えておく (下で配列を捨てるため)
+    n_songs, n_train, n_val_songs = len(songs), len(train_songs), len(val_songs)
+
+    # concatenate は元の配列と結果の両方をメモリに置くので、
+    # 連結し終えたぶんから元を捨てていく (8GB機で4万曲を通すため)。
+    val = np.concatenate(val_songs)
+    val_songs.clear()
+    train = np.concatenate(train_songs)
+    train_songs.clear()
+    songs.clear()
 
     os.makedirs("data", exist_ok=True)
     np.save("data/train.npy", train)
@@ -102,9 +133,9 @@ def main():
         "vocab_size": VS,
         "mode": args.mode,
         "max_tracks": args.max_tracks,
-        "n_songs": len(songs),
-        "n_train_songs": len(train_songs),
-        "n_val_songs": len(val_songs),
+        "n_songs": n_songs,
+        "n_train_songs": n_train,
+        "n_val_songs": n_val_songs,
         "train_tokens": int(train.size),
         "val_tokens": int(val.size),
         "chunk_bars": CB,
@@ -114,11 +145,11 @@ def main():
     with open("data/meta.json", "w") as f:
         json.dump(meta, f, indent=2)
 
-    lens = [len(s) for s in songs]
-    print(f"\n[✓] {len(songs)} 曲を変換 (スキップ {skipped} 曲)")
+    avg = int((train.size + val.size) / max(1, n_songs))
+    print(f"\n[✓] {n_songs:,} 曲を変換 (スキップ {skipped:,} 曲)")
     print(f"    学習 {train.size:,} トークン / 検証 {val.size:,} トークン")
-    print(f"    1曲あたり平均 {int(np.mean(lens)):,} トークン "
-          f"(最短 {min(lens):,} / 最長 {max(lens):,})")
+    print(f"    1曲あたり平均 {avg:,} トークン "
+          f"(最短 {shortest:,} / 最長 {longest:,})")
     print(f"    語彙サイズ {VS} (mode={args.mode})")
 
 

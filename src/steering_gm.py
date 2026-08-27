@@ -115,7 +115,7 @@ class GMSteerer:
         self.section = 0
         self.notes_in_bar = 0
         self.max_notes_per_bar = 200
-        self.after_note = False      # 直前が VEL (音が完結した直後) か
+        self.after_note = False      # 音が1つ完結した直後か
         self.inst_slot = False       # 今ここに INST を置けるか (直前が BAR か VEL)
         self.bar_last_prog = -1      # この小節で最後に置いた楽器 (順序の判定用)
         self.waited = 0              # 未登場パートを待っているスロット数
@@ -176,7 +176,10 @@ class GMSteerer:
                            BAR_ID]
 
         s = ID2TOK.get(tok_id, "")
-        self.after_note = s.startswith("VEL_")
+        # DUR/VEL は省略されうるので、音は PITCH の時点で完結している。
+        # PITCH の直後に小節や次の楽器へ移っても、長さと強さは
+        # 直前の音の値が引き継がれる (トークナイザの規則)。
+        self.after_note = s.startswith(("PITCH_", "DUR_", "VEL_"))
         # INST を置けるのは小節の頭か、音が1つ完結した直後だけ
         self.inst_slot = (s == "BAR") or self.after_note
         if s == "BAR":
@@ -300,8 +303,7 @@ class GMSteerer:
         # 音を出し続けることがある (実測で1小節945音)。
         # 押し上げるだけでは足りないことがあるため、限界の2倍を超えたら
         # 「音が完結した直後」に限ってBARを強制する。
-        # 音の途中で切ると PITCH に DUR/VEL が付かない形になるので、
-        # 直前が VEL のときだけ実行する。
+        # 音が完結した直後 (PITCH/DUR/VEL のあと) に限って実行する。
         if self.notes_in_bar > self.max_notes_per_bar:
             if self.notes_in_bar > self.max_notes_per_bar * 2 and self.after_note:
                 forced = torch.full_like(logits, -float("inf"))

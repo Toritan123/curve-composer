@@ -180,14 +180,22 @@ def encode_midi(path: str, max_tracks: int = MAX_TRACKS,
         for prog in sorted(bars[b], key=lambda p: (p == DRUM_PROGRAM, p)):
             notes = sorted(bars[b][prog], key=lambda x: (x[0], -x[1]))
             ids.append(INST_IDS[prog if prog < DRUM_PROGRAM else 128])
-            last_pos = -1
+            last_pos, last_dur, last_vel = -1, None, None
             for pos, pitch, dur, vel in notes:
                 if pos != last_pos:
                     ids.append(POS_IDS[pos])
                     last_pos = pos
                 ids.append(PITCH_IDS[pitch])
-                ids.append(DUR_IDS[dur - 1])
-                ids.append(VEL_IDS[_vel_bin(vel)])
+                # DUR/VEL は前の音から変わったときだけ置く。
+                # 種類ごとにIDの範囲が分かれているので、省いても
+                # 読み取り側は迷わない。
+                if dur != last_dur:
+                    ids.append(DUR_IDS[dur - 1])
+                    last_dur = dur
+                vb = _vel_bin(vel)
+                if vb != last_vel:
+                    ids.append(VEL_IDS[vb])
+                    last_vel = vb
 
     ids.append(EOS)
     return ids if len(ids) > 64 else []
@@ -244,10 +252,14 @@ def decode_tokens(ids, out_path: str, bpm: float = 110.0):
     insts: dict[int, pretty_midi.Instrument] = {}
 
     bar, pos, cur_prog = -1, 0, None
-    pending, pdur = None, 1
+    # DUR/VEL は省略されうるので、直前の値を「今の既定値」として持ち回る。
+    # 楽器や小節が変わったら忘れる (書き出し側と同じ規則)。
+    DEF_DUR, DEF_VEL = 1, N_VEL_BINS // 2
+    pending, cur_dur, cur_vel = None, DEF_DUR, DEF_VEL
 
-    def flush(vel_bin=None):
-        nonlocal pending, pdur
+    def flush():
+        """溜めている音を書き出す. DUR/VEL は今の既定値を使う."""
+        nonlocal pending
         if pending is None or cur_prog is None:
             pending = None
             return
@@ -256,29 +268,32 @@ def decode_tokens(ids, out_path: str, bpm: float = 110.0):
             insts[cur_prog] = pretty_midi.Instrument(
                 program=0 if is_drum else cur_prog, is_drum=is_drum,
                 name=program_name(cur_prog))
-        v = 80 if vel_bin is None else int((vel_bin + 0.5) * 128 / N_VEL_BINS)
+        v = int((cur_vel + 0.5) * 128 / N_VEL_BINS)
         a = max(0, bar) * BAR_STEPS + pos
         insts[cur_prog].notes.append(pretty_midi.Note(
             velocity=int(np.clip(v, 1, 127)), pitch=int(pending),
-            start=a * step, end=max((a + pdur) * step, a * step + 0.03)))
-        pending, pdur = None, 1
+            start=a * step, end=max((a + cur_dur) * step, a * step + 0.03)))
+        pending = None
 
     for i in ids:
         t = ID2TOK.get(int(i), "PAD")
         if t == "BAR":
             flush(); bar += 1; pos = 0; cur_prog = None
+            cur_dur, cur_vel = DEF_DUR, DEF_VEL
         elif t == "INST_DRUM":
             flush(); cur_prog = DRUM_PROGRAM; pos = 0
+            cur_dur, cur_vel = DEF_DUR, DEF_VEL
         elif t.startswith("INST_"):
             flush(); cur_prog = int(t[5:]); pos = 0
+            cur_dur, cur_vel = DEF_DUR, DEF_VEL
         elif t.startswith("POS_"):
             flush(); pos = int(t[4:])
         elif t.startswith("PITCH_"):
-            flush(); pending = int(t[6:]); pdur = 1
+            flush(); pending = int(t[6:])
         elif t.startswith("DUR_"):
-            pdur = int(t[4:])
+            cur_dur = int(t[4:])       # 溜めている音に効く
         elif t.startswith("VEL_"):
-            flush(int(t[4:]))
+            cur_vel = int(t[4:])
         elif t == "EOS":
             break
     flush()
