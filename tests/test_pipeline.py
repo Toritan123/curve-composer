@@ -324,6 +324,125 @@ def test_no_stuck_notes():
               sum(len(i.notes) for i in pm.instruments) >= 1)
 
 
+def _run_fake_gm_model(st, steps=3000):
+    """
+    文法どおりに進むだけの素朴なモデルを回して、出てきた楽器を数える.
+
+    このモデルは INST_33 (ベース) ばかり弾きたがるように仕込んである。
+    ステアリングが何もしなければベース1本の曲になる。
+    """
+    from src.tokenizer_gm import (
+        BAR_ID as B, BOS as GB, DUR_IDS as D, EOS as GE, INST_IDS as I,
+        KEY_IDS as K, MODE_IDS as M, DENS_IDS as DN, REG_IDS as R,
+        PITCH_IDS as P, POS_IDS as PS, VEL_IDS as V, VOCAB_SIZE as VS,
+    )
+    base = torch.full((1, VS), -1e4)
+    base[0, PS[0]] = 6.0
+    base[0, P[60]] = 5.0
+    base[0, D[0]] = 5.0
+    base[0, V[4]] = 5.0
+    base[0, B] = 6.5              # 1パート弾いたらすぐ小節を閉じたがる
+    base[0, I[33]] = 10.0         # 楽器を選ぶならベース
+    base[0, I[0]] = 1.0
+    base[0, I[128]] = 1.0
+
+    inst_set, pos_set = set(I), set(PS)
+    pitch_set, dur_set, vel_set = set(P), set(D), set(V)
+
+    def allowed(last):
+        if last == B:
+            return inst_set
+        if last in inst_set:
+            return pos_set
+        if last in pos_set:
+            return pitch_set
+        if last in pitch_set:
+            return dur_set
+        if last in dur_set:
+            return vel_set
+        if last in vel_set:
+            return inst_set | pos_set | {B}
+        return {B}
+
+    seq = [GB, K[0], M[0], DN[1], R[1]]
+    for t in seq:
+        st.observe(t)
+    st._primed = True
+    idx = torch.tensor([seq], dtype=torch.long)
+
+    for i in range(steps):
+        out = st(base.clone(), idx, i)
+        ok = allowed(seq[-1])
+        mask = torch.full_like(out, -float("inf"))
+        ids = torch.tensor(sorted(ok), dtype=torch.long)
+        mask[0, ids] = 0.0
+        tok = int(torch.argmax(out + mask).item())
+        seq.append(tok)
+        st.observe(tok)
+        idx = torch.tensor([seq], dtype=torch.long)
+        if tok == GE or st.bar >= st.total_bars:
+            break
+    return seq
+
+
+def test_ensemble_lock():
+    """宣言した編成が「全部鳴る」ことまで保証されるか."""
+    print("\n[編成の保証]")
+    from src.steering_gm import GMSteerer
+    from src.tokenizer_gm import DRUM_PROGRAM
+
+    palette = [0, 33, DRUM_PROGRAM]
+
+    # 保証を切ると、偏ったモデルはベース1本しか出さない (直す前の挙動)
+    off = GMSteerer(key=0, instruments=palette, total_bars=16,
+                    ensemble_period=0, scale_strength=0.0,
+                    dynamics=0.0, structure_strength=0.0)
+    _run_fake_gm_model(off)
+    check("保証を切ると編成が守られない", off.used == {33},
+          f"使われた楽器={sorted(off.used)}")
+
+    on = GMSteerer(key=0, instruments=palette, total_bars=16,
+                   ensemble_period=4,
+                   scale_strength=0.0, dynamics=0.0, structure_strength=0.0)
+    seq = _run_fake_gm_model(on)
+    check("宣言した楽器がすべて登場する", on.used == set(palette),
+          f"使われた楽器={sorted(on.used)}")
+
+    # 一度出て終わりではなく、区間ごとに鳴り続けること
+    from src.tokenizer_gm import ID2TOK as _ID2TOK
+    per_sect, bar = {}, -1
+    for t in seq:
+        nm = _ID2TOK.get(t, "")
+        if nm == "BAR":
+            bar += 1
+        elif nm == "INST_DRUM":
+            per_sect.setdefault(bar // 4, set()).add(DRUM_PROGRAM)
+        elif nm.startswith("INST_"):
+            per_sect.setdefault(bar // 4, set()).add(int(nm[5:]))
+    full = [k for k, v in per_sect.items() if v == set(palette)]
+    check("各区間で編成がそろう", len(full) >= 3,
+          f"そろった区間={len(full)}/{len(per_sect)}")
+
+    # 小節内の並び順 (prog昇順・ドラム最後) と、同じ楽器の二度出しを確認
+    from src.tokenizer_gm import BAR_ID as B, ID2TOK
+    order_ok, dup_ok = True, True
+    cur = []
+    for t in seq + [B]:
+        s = ID2TOK.get(t, "")
+        if s == "BAR":
+            if cur != sorted(cur):
+                order_ok = False
+            if len(cur) != len(set(cur)):
+                dup_ok = False
+            cur = []
+        elif s == "INST_DRUM":
+            cur.append(DRUM_PROGRAM)
+        elif s.startswith("INST_"):
+            cur.append(int(s[5:]))
+    check("小節内の楽器がprog昇順に並ぶ", order_ok)
+    check("同じ楽器が1小節に二度出ない", dup_ok)
+
+
 def main():
     print("=" * 56)
     print("midi-music-ai セルフテスト")
@@ -335,6 +454,7 @@ def main():
     test_batching_on_device()
     test_gm()
     test_no_stuck_notes()
+    test_ensemble_lock()
     print("\n" + "=" * 56)
     print(f"結果: {len(PASS)} 成功 / {len(FAIL)} 失敗")
     if FAIL:

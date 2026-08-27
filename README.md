@@ -477,6 +477,19 @@ python generate_gm.py --instruments "0,33,drums"   # GM program番号で直接
 
 プリセット: `piano pianotrio band rock strings orchestra synth jazz`
 
+**禁止するだけでは足りません。** 5パートを宣言しても、モデルが乗りやすい
+ベースとドラムだけで書き切ってしまうことが実際に起きました。そこで
+「宣言したパートは8小節ごとに最低1回は鳴る」ことまで保証しています。
+
+小節内の楽器はprogram番号の昇順に並ぶ(ドラムが最後)という学習データの
+規則を利用して、**まだ出ていないパートを飛び越す楽器トークンを塞ぐ**方式です。
+順番待ちの列に割り込ませるので、無理な位置に差し込まれることがありません。
+
+```bash
+python generate_gm.py --instruments synth --ensemble_period 4   # 4小節ごと
+python generate_gm.py --instruments synth --ensemble_period 0   # 保証を切る
+```
+
 ### パートごとに別の起伏を与える
 
 ```bash

@@ -6,6 +6,11 @@ GMマルチトラック用の生成時ステアリング.
 
   1. 編成の固定 (palette)
      使ってよい楽器を宣言すると、それ以外の楽器トークンを禁止する。
+     さらに「宣言した楽器が全部鳴り続けること」も保証する (ensemble_period)。
+     禁止だけでは「ベースとドラムしか出ない」ことが実際に起きた。
+     曲を数小節ごとの区間に区切り、その区間にまだ出ていないパートを
+     飛び越す楽器トークンを塞いで、順番待ちさせている。
+     一度出れば終わりにすると、名目だけ2音鳴って消えるパートが出る。
      「ピアノ・ベース・ドラムだけで書け」が確実に守られる。
 
   2. パート別の緊張度カーブ (per-track curves)
@@ -90,6 +95,7 @@ class GMSteerer:
                  structure_strength: float = 0.6,
                  structure_period: int = 4,
                  ensemble_push: float = 1.5,
+                 ensemble_period: int = 8,
                  device: str = "cpu"):
         self.key = int(key) % 12
         self.is_minor = bool(is_minor)
@@ -101,10 +107,18 @@ class GMSteerer:
         self.structure_strength = float(structure_strength)
         self.structure_period = max(1, int(structure_period))
         self.ensemble_push = float(ensemble_push)
+        # 宣言した楽器は、この小節数ごとに最低1回は鳴らせる。
+        # 0 にすると保証を切って ensemble_push だけの動作に戻る。
+        self.ensemble_period = max(2, int(ensemble_period)) if ensemble_period else 0
         self.used: set[int] = set()
+        self.seen_in_section: set[int] = set()
+        self.section = 0
         self.notes_in_bar = 0
         self.max_notes_per_bar = 200
         self.after_note = False      # 直前が VEL (音が完結した直後) か
+        self.inst_slot = False       # 今ここに INST を置けるか (直前が BAR か VEL)
+        self.bar_last_prog = -1      # この小節で最後に置いた楽器 (順序の判定用)
+        self.waited = 0              # 未登場パートを待っているスロット数
 
         self.palette = list(instruments) if instruments else None
         if self.palette:
@@ -114,6 +128,10 @@ class GMSteerer:
                 dtype=torch.long, device=device)
         else:
             self.banned_inst = torch.tensor([], dtype=torch.long, device=device)
+        # prog番号(0-127, 128=ドラム)で INST トークンを引ける表。
+        # 添字がそのまま小節内の並び順になっている (ドラム=128が最後)。
+        self.inst_by_prog = torch.tensor(INST_IDS, dtype=torch.long,
+                                         device=device)
 
         pcs = scale_pitch_classes(self.key, self.is_minor)
         self.out_pitch_ids = torch.tensor(
@@ -140,6 +158,12 @@ class GMSteerer:
         i = min(self.bar, self.total_bars - 1) / max(1, self.total_bars - 1)
         return float(c[int(round(i * (len(c) - 1)))])
 
+    def _mark_used(self, prog: int):
+        self.used.add(prog)
+        self.seen_in_section.add(prog)
+        self.bar_last_prog = prog
+        self.waited = 0
+
     def observe(self, tok_id: int):
         tok_id = int(tok_id)
         if self._queue and _same_kind(tok_id, self._queue[0]):
@@ -153,15 +177,23 @@ class GMSteerer:
 
         s = ID2TOK.get(tok_id, "")
         self.after_note = s.startswith("VEL_")
+        # INST を置けるのは小節の頭か、音が1つ完結した直後だけ
+        self.inst_slot = (s == "BAR") or self.after_note
         if s == "BAR":
             self.bar += 1; self.pos = 0; self.cur_prog = None
             self.notes_in_bar = 0
+            self.bar_last_prog = -1
+            if self.ensemble_period:
+                sect = self.bar // self.ensemble_period
+                if sect != self.section:
+                    self.section = sect
+                    self.seen_in_section = set()
         elif s == "INST_DRUM":
             self.cur_prog = DRUM_PROGRAM; self.pos = 0
-            self.used.add(DRUM_PROGRAM)
+            self._mark_used(DRUM_PROGRAM)
         elif s.startswith("INST_"):
             self.cur_prog = int(s[5:]); self.pos = 0
-            self.used.add(self.cur_prog)
+            self._mark_used(self.cur_prog)
         elif s.startswith("POS_"):
             self.pos = int(s[4:])
         elif s.startswith("PITCH_"):
@@ -190,15 +222,51 @@ class GMSteerer:
         if self.bar < self.total_bars:
             logits[:, EOS] = -float("inf")
 
-        # 1. 編成の固定 + 宣言したのに未登場のパートを後押しする
+        # 1. 編成の固定 + 宣言したパートを必ず登場させる
         if len(self.banned_inst):
             logits[:, self.banned_inst] = -float("inf")
-        if self.palette and self.ensemble_push > 0:
-            unused = [p for p in self.palette if p not in self.used]
-            if unused:
-                ids = torch.tensor([_inst_token(p) for p in unused],
-                                   dtype=torch.long, device=logits.device)
-                logits[:, ids] += self.ensemble_push
+        unused = ([p for p in self.palette if p not in self.seen_in_section]
+                  if self.palette else [])
+        if unused and self.ensemble_push > 0:
+            ids = torch.tensor([_inst_token(p) for p in unused],
+                               dtype=torch.long, device=logits.device)
+            logits[:, ids] += self.ensemble_push
+
+        forced_inst = None
+        if self.inst_slot and self.palette:
+            # 小節内の楽器は prog番号の昇順に並ぶ (学習データがそうなっている)。
+            # 既に置いた楽器以下を禁止すると、同じ小節に同じ楽器が二度出る
+            # 事故も同時に防げる。
+            if self.bar_last_prog >= 0:
+                logits[:, self.inst_by_prog[:self.bar_last_prog + 1]] = \
+                    -float("inf")
+
+            # 区間の後半に入ってもまだ出ていないパートがあれば呼び出す。
+            # 前半は自由にさせて、パートの出入り自体は曲の表情として残す。
+            due = (self.ensemble_period
+                   and self.bar % self.ensemble_period >= self.ensemble_period // 2)
+            if unused and due:
+                target = min(unused)
+                if target > self.bar_last_prog:
+                    # まだ来ていないパートを飛び越す楽器を塞ぐ。
+                    # 間のパートは弾けるので、順番が来れば必ず target になる。
+                    logits[:, self.inst_by_prog[target + 1:]] = -float("inf")
+                    # 小節を閉じて逃げるのも塞ぐ
+                    logits[:, BAR_ID] = -float("inf")
+                    self.waited += 1
+                    # それでも粘るなら (POSを出し続けるなど) 直接置く。
+                    # ここを長く待つと、閉じられない小節に音が溜まって
+                    # 同じ音の重複が増えるので、数音で見切りをつける。
+                    if self.waited > 2:
+                        forced_inst = _inst_token(target)
+                else:
+                    # この小節にはもう入れられない。次の小節に持ち越す。
+                    logits[:, BAR_ID] += 4.0
+
+        if forced_inst is not None:
+            forced = torch.full_like(logits, -float("inf"))
+            forced[:, forced_inst] = 0.0
+            return forced
 
         # 制御トークンは KEY から始まるブロックとしてのみ許す
         logits[:, self.mode_id_arr] = -float("inf")

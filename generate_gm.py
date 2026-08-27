@@ -70,6 +70,8 @@ def main():
     g.add_argument("--dynamics", type=float, default=1.0)
     g.add_argument("--structure", type=float, default=0.6)
     g.add_argument("--structure_period", type=int, default=4)
+    g.add_argument("--ensemble_period", type=int, default=8, metavar="BARS",
+                   help="宣言した楽器を最低1回鳴らす間隔 (小節). 0で保証を切る")
 
     c = ap.add_argument_group("続きの生成")
     c.add_argument("--continue-from", default=None, metavar="MIDI",
@@ -161,7 +163,9 @@ def main():
                        track_curves=track_curves,
                        scale_strength=args.scale, dynamics=args.dynamics,
                        structure_strength=args.structure,
-                       structure_period=args.structure_period, device=device)
+                       structure_period=args.structure_period,
+                       ensemble_period=args.ensemble_period,
+                       device=device)
 
         if seed_ids is not None:
             prompt = list(seed_ids)

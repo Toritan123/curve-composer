@@ -40,10 +40,12 @@ def main():
         out = args.out or os.path.splitext(path)[0] + ".wav"
         t = time.time()
         try:
-            _, eng = render_audio(path, out, engine=args.engine,
-                                  soundfont=args.soundfont,
-                                  timbre=args.timbre, sr=args.sr,
-                                  reverb=args.reverb, stereo=not args.mono)
+            # 戻り値のパスを使う。MP3に変換した場合はWAVが消えているので、
+            # 頼んだパスを見に行くと存在しない。
+            out, eng = render_audio(path, out, engine=args.engine,
+                                    soundfont=args.soundfont,
+                                    timbre=args.timbre, sr=args.sr,
+                                    reverb=args.reverb, stereo=not args.mono)
         except Exception as e:
             print(f"[!] {path}: 変換に失敗しました ({e})")
             continue
