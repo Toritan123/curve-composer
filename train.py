@@ -117,8 +117,10 @@ def main():
         return
 
     torch.manual_seed(args.seed)
-    train_data = np.load("data/train.npy")
-    val_data = np.load("data/val.npy")
+    # 4億トークン級だと配列だけで数百MBある。mmapで開いて、実際に
+    # 使う窓だけをOSに読ませる (8GB機でスワップに落とさないため)。
+    train_data = np.load("data/train.npy", mmap_mode="r")
+    val_data = np.load("data/val.npy", mmap_mode="r")
     meta = json.load(open("data/meta.json"))
     mode = meta.get("mode", "piano")
     CKPT_BEST, CKPT_LAST = ckpt_paths(mode + (f"_{args.tag}" if args.tag else ""))
