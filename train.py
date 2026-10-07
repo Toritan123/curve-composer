@@ -11,6 +11,7 @@ GPTを学習する.
     checkpoints/last_<mode>.pt    … 直近の重み (再開用)
 """
 import argparse
+import contextlib
 import json
 import math
 import os
@@ -77,6 +78,14 @@ def assert_batch_is_sane(x, y, vocab_size: int):
         raise RuntimeError("x と y が同一です。これでは入力をコピーするだけで正解できます")
 
 
+def _grad_scaler(enabled: bool):
+    """fp16用の勾配スケーラ. torch 2.3 で置き場所が変わったので両対応にする."""
+    try:
+        return torch.amp.GradScaler("cuda", enabled=enabled)
+    except (AttributeError, TypeError):
+        return torch.cuda.amp.GradScaler(enabled=enabled)
+
+
 def lr_at(it, warmup, total, lr, min_lr):
     """ウォームアップ後にコサインで減衰させる学習率."""
     if it < warmup:
@@ -103,6 +112,10 @@ def main():
     ap.add_argument("--weight_decay", type=float, default=0.1)
     ap.add_argument("--eval_every", type=int, default=250)
     ap.add_argument("--eval_iters", type=int, default=40)
+    ap.add_argument("--eval_batch", type=int, default=None,
+                    help="検証のバッチ数 (省略時は --batch_size). 途中から別の"
+                         "バッチ数で再開するときは元の値を指定すると、前後で"
+                         "同じ区間の val loss を比べられる")
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--init_from", default=None, metavar="CKPT",
                     help="重みだけ引き継いで学習を始める (微調整用). "
@@ -110,6 +123,9 @@ def main():
     ap.add_argument("--tag", default=None,
                     help="保存名の接尾辞. 例 --tag jpop で model_gm_jpop.pt")
     ap.add_argument("--seed", type=int, default=1337)
+    ap.add_argument("--amp", action="store_true",
+                    help="CUDAで混合精度を使う (bf16が使えればbf16, なければfp16). "
+                         "MPS/CPUでは何もしない")
     args = ap.parse_args()
 
     if not os.path.exists("data/train.npy"):
@@ -128,6 +144,24 @@ def main():
 
     print(f"device={device}  学習{train_data.size:,}トークン "
           f"検証{val_data.size:,}トークン  語彙{meta['vocab_size']} (mode={mode})")
+
+    # 混合精度はCUDAのときだけ使う。MPSでは過去にGPU転送でデータが壊れた
+    # 経緯があるので、Mac側の経路には一切手を入れない。
+    use_amp = args.amp and device == "cuda"
+    amp_dtype = None
+    if use_amp:
+        amp_dtype = (torch.bfloat16 if torch.cuda.is_bf16_supported()
+                     else torch.float16)
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        print(f"混合精度: {str(amp_dtype).replace('torch.', '')}")
+    elif args.amp:
+        print(f"[i] --amp は CUDA 専用です。{device} では単精度のまま学習します")
+    autocast = (lambda: torch.autocast("cuda", dtype=amp_dtype)) if use_amp \
+        else contextlib.nullcontext
+    # fp16 は小さい勾配が0に潰れるので、損失を拡大してから逆伝播する。
+    # bf16 は指数部が単精度と同じなので不要。無効時は何もしない素通しになる。
+    scaler = _grad_scaler(enabled=use_amp and amp_dtype == torch.float16)
 
     cfg = GPTConfig(vocab_size=meta["vocab_size"], block_size=args.block_size,
                     n_layer=args.n_layer, n_head=args.n_head,
@@ -185,9 +219,14 @@ def main():
         サンプラを毎回同じ種で作り直し、常に「同じ区間」で測る。
         こうしないと評価のたびに違う箇所を見ることになり、
         値が上下して最良チェックポイントの選択が運任せになる。
+
+        --amp でも検証は単精度のまま行う。途中まで Mac (単精度) で学習し、
+        続きを GPU で学習したときに、前後の val loss を同じ物差しで
+        比べられるようにするため (最良モデルの判定がずれない)。
         """
         get_val = make_batch_sampler(val_data, args.block_size,
-                                     args.batch_size, device, args.seed + 1)
+                                     args.eval_batch or args.batch_size,
+                                     device, args.seed + 1)
         model.eval()
         tot = 0.0
         for _ in range(args.eval_iters):
@@ -212,11 +251,14 @@ def main():
         tr_loss = 0.0
         for _ in range(args.accum):
             x, y = get_train()
-            _, loss = model(x, y)
-            (loss / args.accum).backward()
+            with autocast():
+                _, loss = model(x, y)
+            scaler.scale(loss / args.accum).backward()
             tr_loss += loss.item() / args.accum
+        scaler.unscale_(opt)          # 勾配を元の大きさに戻してから切り詰める
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-        opt.step()
+        scaler.step(opt)
+        scaler.update()
 
         if (it + 1) % args.eval_every == 0 or it == args.iters - 1:
             vl = evaluate()
