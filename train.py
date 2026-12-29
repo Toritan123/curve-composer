@@ -78,6 +78,20 @@ def assert_batch_is_sane(x, y, vocab_size: int):
         raise RuntimeError("x と y が同一です。これでは入力をコピーするだけで正解できます")
 
 
+def _native_bf16() -> bool:
+    """
+    GPUがbf16を本当に持っているか.
+
+    新しい torch はエミュレーションも「対応」に数えるため、持っていない
+    T4 でも True になる。実測では fp16 の0.139秒/反復に対し0.804秒/反復と
+    5.8倍遅いので、ハードウェア対応だけを見る。
+    """
+    try:
+        return torch.cuda.is_bf16_supported(including_emulation=False)
+    except TypeError:               # この引数が無い古い torch
+        return torch.cuda.is_bf16_supported()
+
+
 def _grad_scaler(enabled: bool):
     """fp16用の勾配スケーラ. torch 2.3 で置き場所が変わったので両対応にする."""
     try:
@@ -150,8 +164,7 @@ def main():
     use_amp = args.amp and device == "cuda"
     amp_dtype = None
     if use_amp:
-        amp_dtype = (torch.bfloat16 if torch.cuda.is_bf16_supported()
-                     else torch.float16)
+        amp_dtype = torch.bfloat16 if _native_bf16() else torch.float16
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
         print(f"混合精度: {str(amp_dtype).replace('torch.', '')}")

@@ -565,6 +565,8 @@ python generate_gm.py --ckpt checkpoints/model_gm_mine.pt --instruments band
 - Mac ではメモリ(8GB)の都合でバッチ4×勾配蓄積4、GPU ではバッチ16×蓄積1。
   **1ステップで見るトークン数が同じ**なので、学習率の予定はそのまま続きます
 - `--amp` で混合精度(T4 は fp16、L4/A100 は bf16)。Mac では何もしません
+- Colab の CLI があれば、ノートブックもドライブも要りません。
+  `python colab/colab_job.py start` が GPU の確保・送信・学習・10分ごとの回収までやります
 - `--eval_batch 4` で、検証を Mac の前半と**同じ160区間**で測ります。
   指定しないとバッチ16で640区間を測ることになり、前半との比較(最良モデルの判定)がずれます
 - チェックポイントはドライブに直接書くので、無料版で切断されても
