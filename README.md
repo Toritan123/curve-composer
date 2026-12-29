@@ -186,13 +186,16 @@ arrangement: all 128 programs plus drums, as separate parts.
 
 ```bash
 python download_data.py lakh              # 17k real GM files
-python prepare_data.py --dir data/midi/lakh --mode gm --limit 3000
-python train.py --block_size 1024 --batch_size 2 --accum 4 --iters 4000
+python download_data.py pop909
+python prepare_data.py --mode gm          # everything in data/midi
+python train.py --block_size 1024 --batch_size 4 --accum 4 --iters 15000 --warmup 500 --tag v3
 python generate_gm.py --instruments band --key F --curve song
 ```
 
-**Trained model**: 11.2M parameters on 2954 Lakh songs (48.6M tokens), 4000
-steps, ~2.4h on an M1. Validation loss **0.8800**, next-token accuracy 68.2%.
+**Trained model (v3.0)**: 11.2M parameters on 17,872 songs (Lakh clean_midi +
+POP909, 191M tokens), 15,000 steps — the last 9,000 took 25 minutes on a free
+Colab T4. Validation loss **0.8413**, next-token accuracy 74.8%. Those numbers
+are not comparable with v2.0 (0.8800), which used a more verbose token format.
 
 ### Lock the ensemble
 
@@ -252,9 +255,10 @@ legal situation from the base model. Keep those local.
 
 ### What GM mode costs
 
-A multi-track bar is ~164 tokens, so a 1024-token context holds about 6.5
-bars. That is one phrase, not one song. Long-range shape comes from the curve
-and the self-similarity bias, not from context length.
+Multi-track bars are expensive, so duration and velocity are written only when
+they change. That cut the token count by 40%. On the 42,082-song corpus where it
+was measured, a bar is ~97 tokens and a 1024-token context holds about 10 bars.
+Long-range shape still comes from the curve and the self-similarity bias.
 
 ---
 
@@ -293,8 +297,8 @@ Useful `generate.py` flags:
 - **It writes phrases, not songs.** 32 bars of coherent material is realistic;
   it has no notion of verse/chorus form beyond what the curve imposes.
 - **Two models, two shapes.** The piano model flattens everything into one
-  stream; GM mode keeps the parts but only sees ~6.5 bars at a time.
-- **Trained on 909 songs.** That is small. Expect pop-adjacent idioms and
+  stream; GM mode keeps the parts but only sees about 10 bars at a time.
+- **The piano model is trained on 909 songs.** That is small. Expect pop-adjacent idioms and
   occasional cliché.
 - **The synthesizer is a synthesizer**, not a sampled piano. It sounds clean and
   playable, not like a Steinway.
@@ -458,13 +462,16 @@ M1 MacBook Air(8GB)で約2.4時間。検証loss **1.4811**、パープレキシ�
 
 ```bash
 python download_data.py lakh              # 実GM 17,000曲
-python prepare_data.py --dir data/midi/lakh --mode gm --limit 3000
-python train.py --block_size 1024 --batch_size 2 --accum 4 --iters 4000
+python download_data.py pop909
+python prepare_data.py --mode gm          # data/midi 以下を全部使う
+python train.py --block_size 1024 --batch_size 4 --accum 4 --iters 15000 --warmup 500 --tag v3
 python generate_gm.py --instruments band --key F --curve song
 ```
 
-**学習済みモデル**: 11.2Mパラメータ、Lakh 2,954曲(4,860万トークン)、
-4000ステップ、M1で約2.4時間。検証loss **0.8800**、次トークン的中率68.2%。
+**学習済みモデル (v3.0)**: 11.2Mパラメータ、Lakh + POP909 の17,872曲
+(1億9,062万トークン)、15,000ステップ。後半の9,000ステップは無料の Colab T4 で
+25分でした。検証loss **0.8413**、次トークン的中率74.8%。v2.0 (0.8800) とは
+トークンの形式が違うので、この数字どうしは比べられません。
 
 ### 編成を固定する
 
@@ -627,7 +634,7 @@ python structure.py "新=output/final/gm_v3/*.mid" "旧=output/final/gm/*.mid"
   書き分けるところまでは行きません。
 - **モデルは2種類**。ピアノ版は全パートを1本に潰し、GM版は編成を保ちますが
   一度に見えるのは約10小節です。
-- **学習は909曲のみ**。決して多くはなく、ポップス寄りの手癖が出ます。
+- **ピアノ版の学習は909曲のみ**。決して多くはなく、ポップス寄りの手癖が出ます。
 - **シンセはシンセ**です。生ピアノのサンプリング音源ではありません。
 - **研究上の新規性を主張するものではありません**。制約付きデコード、REMI、
   制御トークンはいずれも既存技術です。珍しいのは**組み合わせ**

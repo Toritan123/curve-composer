@@ -26,3 +26,4 @@ soundfonts/
 
 # Colabへアップロードする一式 (学習データ入り。コミットしない)
 colab_upload/
+checkpoints/*.log
