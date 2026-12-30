@@ -586,6 +586,47 @@ def test_compact_tokens():
         check("音の長さが1種類に潰れていない", len(durs) > 1, f"{sorted(durs)}")
 
 
+def test_dedup():
+    print("\n[重複除去と漏れのない分割]")
+    from src.dedup import (WINDOW, dedup_and_group, fingerprints,
+                           split_groups, split_songs, title_key)
+    rng = np.random.default_rng(0)
+
+    def song(bars=40):
+        out = [1]
+        for _ in range(bars):
+            out += [3] + list(rng.integers(10, 300, size=60))
+        return np.array(out, dtype=np.int16)
+
+    base = [song() for _ in range(40)]
+    copy = base[0].copy()
+    copy[-300:] = rng.integers(10, 300, size=300)       # 終わりだけ違う写し
+    partly = np.concatenate([base[1][:900], song()[1:]])  # 一部だけ共有
+    songs = base + [copy, partly]
+    prints = [fingerprints(s, 3) for s in songs]
+    keys = [f"k{i}" for i in range(len(songs))]
+    keys[3] = keys[2]                                   # 同じ曲名の別版
+    keep, groups = dedup_and_group(prints, keys)
+    check("ほぼ同じ曲は1つだけ残る", int(keep[[0, 40]].sum()) == 1)
+    check("別の曲は消えない", bool(keep[1:40].all() and keep[41]),
+          f"{int(keep.sum())}/{len(songs)}")
+    check("一部を共有する曲は同じグループ", groups[1] == groups[41])
+    check("同じ曲名の別版は同じグループ", groups[2] == groups[3])
+    check("無関係な曲は別グループ", len(set(groups[4:40])) == 36)
+    ok = True
+    for seed in range(20):
+        v = split_groups(groups, 0.2, seed)
+        ok &= not (set(groups[v]) & set(groups[~v])) and 0 < v.sum() < len(v)
+    check("グループが学習と検証に割れない", bool(ok))
+    back = split_songs(np.concatenate(songs), 1)
+    check("連結した列を曲ごとに戻せる", len(back) == len(songs) and
+          all(np.array_equal(x, y) for x, y in zip(back, songs)))
+    check("短すぎる曲でも落ちない",
+          fingerprints(np.full(WINDOW - 1, 3, np.int16), 3).size == 0)
+    check("曲名の鍵が版番号を無視する",
+          title_key("a/Song.2.mid") == title_key("a/Song.mid"))
+
+
 def main():
     print("=" * 56)
     print("midi-music-ai セルフテスト")
@@ -600,6 +641,7 @@ def main():
     test_ensemble_lock()
     test_infill()
     test_compact_tokens()
+    test_dedup()
     print("\n" + "=" * 56)
     print(f"結果: {len(PASS)} 成功 / {len(FAIL)} 失敗")
     if FAIL:

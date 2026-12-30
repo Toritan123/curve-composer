@@ -9,8 +9,8 @@ data/midi/ 以下のMIDIを全てトークン化し、学習用データを作�
     data/train.npy / data/val.npy   … トークンID列 (曲単位で分割)
     data/meta.json                  … 語彙サイズなどの情報
 
-学習/検証は「曲単位」で分ける。同じ曲の前半と後半が両方に入ると
-検証の意味がなくなる (データ漏洩) ため。
+ほぼ同じ曲は1つだけ残し、似た曲や同じ曲名の別版は必ず学習/検証の同じ側に
+入れる (src/dedup.py)。写しが両側にあると検証lossが実力より良く出るため。
 """
 import argparse
 import glob
@@ -22,7 +22,9 @@ from multiprocessing import Pool
 
 import numpy as np
 
-from src.tokenizer import BAR_STEPS
+from src.dedup import (dedup_and_group, fingerprints, split_groups,
+                       split_songs, title_key)
+from src.tokenizer import BAR_ID, BAR_STEPS, BOS
 
 _MODE = "piano"
 _MAX_TRACKS = 5
@@ -65,6 +67,10 @@ def main():
                     help="gmモードで残す最大パート数")
     ap.add_argument("--limit", type=int, default=0,
                     help="使う曲数の上限 (0=全部). 大きすぎるコーパス向け")
+    ap.add_argument("--out", default="data", help="保存先フォルダ")
+    ap.add_argument("--val_from", default=None, metavar="NPY",
+                    help="この曲を検証に固定し、似た曲を学習から外す "
+                         "(別のモデルと同じ曲で比べるため)")
     args = ap.parse_args()
 
     paths = []
@@ -81,21 +87,33 @@ def main():
 
     if args.mode == "gm":
         from src.tokenizer_gm import VOCAB_SIZE as VS, CHUNK_BARS as CB
+        from src.tokenizer_gm import BAR_ID as bar_id, BOS as bos_id
     else:
         from src.tokenizer import VOCAB_SIZE as VS, CHUNK_BARS as CB
+        bar_id, bos_id = BAR_ID, BOS
 
     print(f"{len(paths)} 個のMIDIを {args.workers} プロセスで変換します "
           f"(mode={args.mode})…")
-    songs, skipped, done, tokens = [], 0, 0, 0
+    songs, prints, keys = [], [], []
+    if args.val_from:
+        songs = split_songs(np.load(args.val_from), bos_id)
+        prints = [fingerprints(x, bar_id) for x in songs]
+        keys = [f"\0val{i}" for i in range(len(songs))]
+    n_fixed = len(songs)
+    skipped, done, tokens = 0, 0, 0
     shortest, longest = 1 << 30, 0
     t0 = time.time()
     with Pool(args.workers, initializer=_init_worker,
               initargs=(args.mode, args.max_tracks)) as pool:
         # imap で1曲ずつ受け取る。map だと全曲ぶんを一度に抱えることになる。
-        for ids in pool.imap_unordered(_encode_one, paths, chunksize=8):
+        # 順番を保つので、同じ入力と seed なら分割も毎回同じになる。
+        for path, ids in zip(paths, pool.imap(_encode_one, paths,
+                                              chunksize=8)):
             done += 1
             if ids.size > 32:
                 songs.append(ids)
+                prints.append(fingerprints(ids, bar_id))
+                keys.append(title_key(path))
                 tokens += ids.size
                 shortest = min(shortest, int(ids.size))
                 longest = max(longest, int(ids.size))
@@ -110,13 +128,31 @@ def main():
         print("[!] 有効な曲がありませんでした。")
         return
 
-    # 曲単位でシャッフルして分割
-    random.Random(args.seed).shuffle(songs)
-    n_val = max(1, int(len(songs) * args.val_frac))
-    val_songs, train_songs = songs[:n_val], songs[n_val:]
+    # 重複を除き、似た曲が両側に分かれないように分割
+    keep, groups = dedup_and_group(prints, keys)
+    prints.clear()
+    fixed = np.arange(len(songs)) < n_fixed
+    if n_fixed:
+        is_val = fixed
+        related = ~fixed & np.isin(groups, groups[fixed])
+        keep = (keep | fixed) & ~related
+        print(f"  検証用の {n_fixed:,} 曲に似た {int(related.sum()):,} 曲を"
+              f"学習から外しました")
+    else:
+        is_val = np.zeros(len(songs), dtype=bool)
+        kept = np.flatnonzero(keep)
+        is_val[kept] = split_groups(groups[kept], args.val_frac, args.seed)
+    n_dup = int((~keep).sum())
+    print(f"  重複などで除いた曲: {n_dup:,} / {len(songs):,}")
+    val_songs = [songs[i] for i in np.flatnonzero(keep & is_val)]
+    train_songs = [songs[i] for i in np.flatnonzero(keep & ~is_val)]
+    if not val_songs or not train_songs:
+        print("[!] 似ていない曲が2曲以上ないと、学習と検証に分けられません。")
+        return
 
     # 曲数は連結する前に控えておく (下で配列を捨てるため)
-    n_songs, n_train, n_val_songs = len(songs), len(train_songs), len(val_songs)
+    n_train, n_val_songs = len(train_songs), len(val_songs)
+    n_songs = n_train + n_val_songs
 
     # concatenate は元の配列と結果の両方をメモリに置くので、
     # 連結し終えたぶんから元を捨てていく (8GB機で4万曲を通すため)。
@@ -126,14 +162,15 @@ def main():
     train_songs.clear()
     songs.clear()
 
-    os.makedirs("data", exist_ok=True)
-    np.save("data/train.npy", train)
-    np.save("data/val.npy", val)
+    os.makedirs(args.out, exist_ok=True)
+    np.save(os.path.join(args.out, "train.npy"), train)
+    np.save(os.path.join(args.out, "val.npy"), val)
     meta = {
         "vocab_size": VS,
         "mode": args.mode,
         "max_tracks": args.max_tracks,
         "n_songs": n_songs,
+        "n_removed_duplicates": n_dup,
         "n_train_songs": n_train,
         "n_val_songs": n_val_songs,
         "train_tokens": int(train.size),
@@ -142,7 +179,7 @@ def main():
         "bar_steps": BAR_STEPS,
         "source_dir": args.dir,
     }
-    with open("data/meta.json", "w") as f:
+    with open(os.path.join(args.out, "meta.json"), "w") as f:
         json.dump(meta, f, indent=2)
 
     avg = int((train.size + val.size) / max(1, n_songs))

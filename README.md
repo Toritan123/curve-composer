@@ -194,8 +194,17 @@ python generate_gm.py --instruments band --key F --curve song
 
 **Trained model (v3.0)**: 11.2M parameters on 17,872 songs (Lakh clean_midi +
 POP909, 191M tokens), 15,000 steps — the last 9,000 took 25 minutes on a free
-Colab T4. Validation loss **0.8413**, next-token accuracy 74.8%. Those numbers
-are not comparable with v2.0 (0.8800), which used a more verbose token format.
+Colab T4. Validation loss **0.84**, next-token accuracy 74.5%, measured on 627
+songs that share no passage with the training data. Those numbers are not
+comparable with v2.0 (0.8800), which used a more verbose token format.
+
+> **Correction:** earlier versions of this page gave 0.8413 and 74.8%, measured
+> on all 893 validation songs. Lakh contains many near-copies of the same song,
+> and 29% of those validation songs shared passages with the training set. Under
+> identical conditions the full set scores 0.832 ± 0.014 and the 627 clean songs
+> 0.844 ± 0.015, so the effect was small, but the original split was not clean.
+> `prepare_data.py` now removes near-duplicates and keeps related songs on the
+> same side. Measured with `eval_loss.py`.
 
 ### Lock the ensemble
 
@@ -267,12 +276,13 @@ Long-range shape still comes from the curve and the self-similarity bias.
 | Script | What it does |
 |---|---|
 | `download_data.py` | Fetch POP909 (default) or MAESTRO |
-| `prepare_data.py` | MIDI → token arrays, split by song |
+| `prepare_data.py` | MIDI → token arrays: drops near-duplicates, keeps related songs on one side of the split |
 | `train.py` | Train the model (`--resume` supported) |
 | `generate.py` | Compose → `.mid` + `.wav` |
 | `render.py` | Any MIDI → WAV |
 | `generate_gm.py` | GM multi-track: ensemble lock, per-track curves, continuation |
 | `evaluate.py` | Measure the steering effects |
+| `eval_loss.py` | Loss and accuracy of any checkpoint on any token file |
 | `tests/test_pipeline.py` | Self-test, no pytest needed |
 
 Useful `generate.py` flags:
@@ -470,8 +480,16 @@ python generate_gm.py --instruments band --key F --curve song
 
 **学習済みモデル (v3.0)**: 11.2Mパラメータ、Lakh + POP909 の17,872曲
 (1億9,062万トークン)、15,000ステップ。後半の9,000ステップは無料の Colab T4 で
-25分でした。検証loss **0.8413**、次トークン的中率74.8%。v2.0 (0.8800) とは
-トークンの形式が違うので、この数字どうしは比べられません。
+25分でした。検証loss **0.84**、次トークン的中率74.5%(学習データと共通する
+部分がない627曲で測定)。v2.0 (0.8800) とはトークンの形式が違うので、
+この数字どうしは比べられません。
+
+> **訂正:** 以前は、検証用の893曲すべてで測った 0.8413 と 74.8% を載せて
+> いました。Lakh にはほぼ同じ曲が多く、検証曲の29%は一部が学習データにも
+> 入っていました。同じ条件で測り直すと、全曲では 0.832 ± 0.014、重複のない
+> 627曲では 0.844 ± 0.015 です。影響は小さいものの、元の分け方は適切では
+> ありませんでした。今の `prepare_data.py` はほぼ同じ曲を除き、似た曲を必ず
+> 同じ側に入れます。測定には `eval_loss.py` を使いました。
 
 ### 編成を固定する
 
