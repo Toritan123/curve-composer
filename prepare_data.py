@@ -57,7 +57,11 @@ def _init_worker(mode, max_tracks):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--dir", default="data/midi", help="MIDIを探すフォルダ")
+    ap.add_argument("--dir", default=None,
+                    help="MIDIを探すフォルダ (既定 data/midi)")
+    ap.add_argument("--tokens", nargs="+", default=[], metavar="FILE",
+                    help="変換済みの .npy/.npz もまとめる. "
+                         "--dir を省くとこれだけを使う")
     ap.add_argument("--workers", type=int, default=max(1, os.cpu_count() - 1))
     ap.add_argument("--val_frac", type=float, default=0.05)
     ap.add_argument("--seed", type=int, default=1234)
@@ -73,11 +77,13 @@ def main():
                          "(別のモデルと同じ曲で比べるため)")
     args = ap.parse_args()
 
+    if args.dir is None and not args.tokens:
+        args.dir = "data/midi"
     paths = []
-    for ext in ("*.mid", "*.midi", "*.MID"):
+    for ext in ("*.mid", "*.midi", "*.MID") if args.dir else ():
         paths += glob.glob(os.path.join(args.dir, "**", ext), recursive=True)
     paths = sorted(set(paths))
-    if not paths:
+    if not paths and not args.tokens:
         print(f"[!] {args.dir}/ にMIDIがありません。")
         return
 
@@ -100,8 +106,14 @@ def main():
         prints = [fingerprints(x, bar_id) for x in songs]
         keys = [f"\0val{i}" for i in range(len(songs))]
     n_fixed = len(songs)
+    for f in args.tokens:
+        data = np.load(f)
+        part = split_songs(data["ids"] if f.endswith(".npz") else data, bos_id)
+        songs += part
+        prints += [fingerprints(x, bar_id) for x in part]
+        keys += [f"\0{f}:{i}" for i in range(len(part))]
+        print(f"  {f}: {len(part):,} 曲", flush=True)
     skipped, done, tokens = 0, 0, 0
-    shortest, longest = 1 << 30, 0
     t0 = time.time()
     with Pool(args.workers, initializer=_init_worker,
               initargs=(args.mode, args.max_tracks)) as pool:
@@ -115,8 +127,6 @@ def main():
                 prints.append(fingerprints(ids, bar_id))
                 keys.append(title_key(path))
                 tokens += ids.size
-                shortest = min(shortest, int(ids.size))
-                longest = max(longest, int(ids.size))
             else:
                 skipped += 1
             if done % 2000 == 0 or done == len(paths):
@@ -143,6 +153,8 @@ def main():
         kept = np.flatnonzero(keep)
         is_val[kept] = split_groups(groups[kept], args.val_frac, args.seed)
     n_dup = int((~keep).sum())
+    lengths = [int(songs[i].size) for i in np.flatnonzero(keep)]
+    shortest, longest = min(lengths), max(lengths)
     print(f"  重複などで除いた曲: {n_dup:,} / {len(songs):,}")
     val_songs = [songs[i] for i in np.flatnonzero(keep & is_val)]
     train_songs = [songs[i] for i in np.flatnonzero(keep & ~is_val)]
@@ -178,6 +190,7 @@ def main():
         "chunk_bars": CB,
         "bar_steps": BAR_STEPS,
         "source_dir": args.dir,
+        "source_tokens": args.tokens,
     }
     with open(os.path.join(args.out, "meta.json"), "w") as f:
         json.dump(meta, f, indent=2)
