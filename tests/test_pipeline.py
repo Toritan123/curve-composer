@@ -627,6 +627,32 @@ def test_dedup():
           title_key("a/Song.2.mid") == title_key("a/Song.mid"))
 
 
+def test_no_repeated_notes():
+    print("\n[12] 同じ位置で同じ音を繰り返さない")
+    import torch
+    from src.steering_gm import GMSteerer, DRUM_PROGRAM
+    from src.tokenizer_gm import (BAR_ID, BOS, INST_IDS, PITCH_IDS, POS_IDS,
+                                  VOCAB_SIZE)
+    st = GMSteerer(key=0, instruments=[0, DRUM_PROGRAM], total_bars=8,
+                   structure_strength=1.0, structure_period=1)
+
+    def blocked(tok, *history):
+        """history まで進めた状態で、tok が選べなくなっているか."""
+        for t in history:
+            st.observe(t)
+        return bool(st(torch.zeros(1, VOCAB_SIZE), None, 0)[0, tok]
+                    == -float("inf"))
+    st._primed = True
+    c, e = PITCH_IDS[60], PITCH_IDS[64]
+    check("最初の1音は選べる", not blocked(c, BOS, BAR_ID, INST_IDS[0], POS_IDS[0]))
+    check("同じ位置の同じ音は選べない", blocked(c, c))
+    check("同じ位置の別の音は選べる (和音)", not blocked(e))
+    check("次の位置では同じ音を選べる", not blocked(c, POS_IDS[4]))
+    check("別の楽器なら同じ音を選べる",
+          not blocked(c, c, INST_IDS[DRUM_PROGRAM], POS_IDS[4]))
+    check("前の小節と同じ音は選べる", not blocked(c, BAR_ID, INST_IDS[0], POS_IDS[0]))
+
+
 def main():
     print("=" * 56)
     print("midi-music-ai セルフテスト")
@@ -642,6 +668,7 @@ def main():
     test_infill()
     test_compact_tokens()
     test_dedup()
+    test_no_repeated_notes()
     print("\n" + "=" * 56)
     print(f"結果: {len(PASS)} 成功 / {len(FAIL)} 失敗")
     if FAIL:

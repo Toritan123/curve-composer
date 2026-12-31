@@ -320,6 +320,17 @@ class GMSteerer:
                                    dtype=torch.long, device=logits.device)
                 logits[:, ids] += self.structure_strength * 2.5
 
+        # 5. 同じ楽器・同じ位置で同じ音を二度鳴らさない
+        # 実曲にも約4%あり (同じ音色のトラックをまとめた名残)、モデルが
+        # それを増幅して1音を出し続けることがある (実測で全体の約3割)。
+        # 書き出し時に1音へまとめられるので、文脈を無駄にするだけになる。
+        if prog is not None:
+            played = self.memory.get((prog, self.bar, self.pos))
+            if played:
+                ids = torch.tensor([PITCH_IDS[p] for p in set(played)],
+                                   dtype=torch.long, device=logits.device)
+                logits[:, ids] = -float("inf")
+
         return logits
 
 
