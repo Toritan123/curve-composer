@@ -192,13 +192,40 @@ python train.py --block_size 1024 --batch_size 4 --accum 4 --iters 15000 --warmu
 python generate_gm.py --instruments band --key F --curve song
 ```
 
-**Trained model (v3.0)**: 11.2M parameters on 17,872 songs (Lakh clean_midi +
-POP909, 191M tokens), 15,000 steps — the last 9,000 took 25 minutes on a free
-Colab T4. Validation loss **0.84**, next-token accuracy 74.5%, measured on 627
-songs that share no passage with the training data. Those numbers are not
-comparable with v2.0 (0.8800), which used a more verbose token format.
+**Trained model (v4.0)**: 32.2M parameters (10 layers, 512 dims) on 81,287
+songs (Lakh MIDI Dataset + POP909, 693M tokens), 40,000 steps, about 4 hours on
+free Colab and Kaggle T4s. Both versions are scored on
+the same 627 held-out songs (12 of v4's training songs share a two-bar passage
+with them):
 
-> **Correction:** earlier versions of this page gave 0.8413 and 74.8%, measured
+| | v4.0 | v3.0 |
+|---|---|---|
+| Parameters / training songs | 32.2M / 81,287 | 11.2M / 17,872 |
+| Validation loss | **0.721** ± 0.013 | 0.844 ± 0.015 |
+| Next-token accuracy | **77.6%** | 74.5% |
+
+Neither is comparable with v2.0 (0.8800), which used a more verbose token format.
+
+**Randomness matters more than the loss for rhythm.** With the setting tuned
+for v3 (`--temperature 1.1`), v4 predicted better but its drums wandered. The
+default is now 0.9:
+
+| | Songs | Drums identical to the previous bar | Bars with snare on 2 and 4 |
+|---|---|---|---|
+| v3, temperature 1.1 | 11 | 0.83 | 1% |
+| v4, temperature 1.1 | 12 | 0.56 | 14% |
+| **v4, temperature 0.9 (default)** | 6 | 0.84 | 30% |
+| Real songs, not trained on | 124 | 0.74 | 43% |
+
+The first column is the overlap of drum hits between neighbouring bars. These
+are small samples and songs vary a lot. For v3 and older, pass
+`--temperature 1.1`.
+
+The commands above train a v3-sized model on a Mac. For v4,
+`colab/lmd_job.py` tokenizes the full Lakh dataset, `prepare_data.py --tokens`
+merges it, and `colab/colab_job.py` or `colab/kaggle_job.py` trains on a free GPU.
+
+> **Correction (v3.0):** earlier versions of this page gave 0.8413 and 74.8%, measured
 > on all 893 validation songs. Lakh contains many near-copies of the same song,
 > and 29% of those validation songs shared passages with the training set. Under
 > identical conditions the full set scores 0.832 ± 0.014 and the 627 clean songs
@@ -478,13 +505,39 @@ python train.py --block_size 1024 --batch_size 4 --accum 4 --iters 15000 --warmu
 python generate_gm.py --instruments band --key F --curve song
 ```
 
-**学習済みモデル (v3.0)**: 11.2Mパラメータ、Lakh + POP909 の17,872曲
-(1億9,062万トークン)、15,000ステップ。後半の9,000ステップは無料の Colab T4 で
-25分でした。検証loss **0.84**、次トークン的中率74.5%(学習データと共通する
-部分がない627曲で測定)。v2.0 (0.8800) とはトークンの形式が違うので、
-この数字どうしは比べられません。
+**学習済みモデル (v4.0)**: 32.2Mパラメータ(10層・512次元)、Lakh + POP909 の
+81,287曲(6億9,327万トークン)、40,000ステップ。無料の Colab と Kaggle の T4 で
+合わせて約4時間でした。どちらも、学習に使っていない同じ627曲で採点して
+います(v4 の学習曲のうち12曲だけ、2小節ほどの共通部分がありました)。
 
-> **訂正:** 以前は、検証用の893曲すべてで測った 0.8413 と 74.8% を載せて
+| | v4.0 | v3.0 |
+|---|---|---|
+| パラメータ数 / 学習曲数 | 32.2M / 81,287曲 | 11.2M / 17,872曲 |
+| 検証loss | **0.721** ± 0.013 | 0.844 ± 0.015 |
+| 次トークン的中率 | **77.6%** | 74.5% |
+
+v2.0 (0.8800) とはトークンの形式が違うので、この数字とは比べられません。
+
+**リズムには、lossよりもランダムさの設定が効きました。** v3 用の値
+(`--temperature 1.1`)のままだと、v4 は予測が正確なのにドラムが安定しません
+でした。今の標準は 0.9 です。
+
+| | 曲数 | 隣の小節とのドラムの一致 | 2・4拍目にスネアが入る小節 |
+|---|---|---|---|
+| v3(1.1) | 11 | 0.83 | 1% |
+| v4(1.1) | 12 | 0.56 | 14% |
+| **v4(0.9、標準)** | 6 | 0.84 | 30% |
+| 実際の曲(学習に未使用) | 124 | 0.74 | 43% |
+
+曲数が少なく、曲ごとの差も大きいので目安です。v3 以前のモデルには
+`--temperature 1.1` を付けてください。
+
+上のコマンドは、Mac で v3 と同じ大きさのモデルを学習するものです。v4 では
+`colab/lmd_job.py` で Lakh の全曲をトークンにし、`prepare_data.py --tokens` で
+まとめ、`colab/colab_job.py` か `colab/kaggle_job.py` で無料のGPUを使って
+学習しました。
+
+> **訂正 (v3.0):** 以前は、検証用の893曲すべてで測った 0.8413 と 74.8% を載せて
 > いました。Lakh にはほぼ同じ曲が多く、検証曲の29%は一部が学習データにも
 > 入っていました。同じ条件で測り直すと、全曲では 0.832 ± 0.014、重複のない
 > 627曲では 0.844 ± 0.015 です。影響は小さいものの、元の分け方は適切では
@@ -592,6 +645,8 @@ python generate_gm.py --ckpt checkpoints/model_gm_mine.pt --instruments band
 - `--amp` で混合精度(T4 は fp16、L4/A100 は bf16)。Mac では何もしません
 - Colab の CLI があれば、ノートブックもドライブも要りません。
   `python colab/colab_job.py start` が GPU の確保・送信・学習・10分ごとの回収までやります
+- Kaggle なら `python colab/kaggle_job.py upload`、続けて `start`。始めたあとは Mac を閉じても
+  止まりません(電話番号の確認が済んでいないと、GPU なしで起動します)
 - `--eval_batch 4` で、検証を Mac の前半と**同じ160区間**で測ります。
   指定しないとバッチ16で640区間を測ることになり、前半との比較(最良モデルの判定)がずれます
 - チェックポイントはドライブに直接書くので、無料版で切断されても
@@ -644,7 +699,8 @@ python structure.py "新=output/final/gm_v3/*.mid" "旧=output/final/gm/*.mid"
 判断した誤りでした。
 
 差がはっきり出たのは重複率です。旧モデルが出した音の8割は、同じ高さの音の
-重なりで、MIDIにすると消えていました。
+重なりで、MIDIにすると消えていました。今は、同じ楽器が同じ位置で同じ音を
+二度選べないようにしてあり、v4 の標準設定で作った6曲では1音も消えていません。
 
 ## 正直な限界
 
