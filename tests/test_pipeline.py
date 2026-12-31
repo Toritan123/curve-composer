@@ -653,6 +653,54 @@ def test_no_repeated_notes():
     check("前の小節と同じ音は選べる", not blocked(c, BAR_ID, INST_IDS[0], POS_IDS[0]))
 
 
+def test_form():
+    print("\n[13] 曲の構成 (Aメロ・サビ)")
+    import torch
+    from src.form import SongBuilder, closing_bar, parse_form, section_palette
+    from src.infill import parse_song
+    from src.model import GPT, GPTConfig
+    from src.tokenizer_gm import (DRUM_PROGRAM, PITCH_IDS, POS_IDS, VOCAB_SIZE,
+                                  decode_tokens)
+    check("構成表が読める", parse_form("I4 A8,C") == [("I", 4), ("A", 8), ("C", 8)])
+    bad = 0
+    for spec in ("", "A0", "8A", "A99", "サビ"):
+        try:
+            parse_form(spec)
+        except ValueError:
+            bad += 1
+    check("おかしな構成はエラーになる", bad == 5, f"{bad}/5")
+    band = [0, 30, 33, DRUM_PROGRAM]
+    check("Aメロは伴奏を1つ休ませる", section_palette(band, "A") == [0, 33, 128])
+    check("サビは全員そろう", section_palette(band, "C") == band)
+    end = closing_bar({"ctrl": [], "tracks": {
+        0: [POS_IDS[3], PITCH_IDS[62], PITCH_IDS[65]], 33: [POS_IDS[0], PITCH_IDS[38]],
+        5: []}}, 0, False)["tracks"]
+    pcs = {p: {PITCH_IDS.index(t) % 12 for t in b if t in PITCH_IDS}
+           for p, b in end.items()}
+    check("最後は主和音で終わる", pcs[0] <= {0, 4, 7} and pcs[33] == {0}
+          and 5 not in pcs)
+
+    torch.manual_seed(0)
+    m = GPT(GPTConfig(vocab_size=VOCAB_SIZE, block_size=256, n_layer=1,
+                      n_head=2, n_embd=32, dropout=0.0))
+    form = parse_form("I2 A4 C4 A4 C4 O2")
+    ids, plan = SongBuilder(m, band, key=0,
+                            sampling=dict(temperature=1.0)).build(form)
+    bars = [b["tracks"] for b in parse_song(ids)[1]]
+    check("小節数が構成どおり", len(bars) == 20, f"{len(bars)}小節")
+    check("Aメロが戻ってくる (つなぎの1小節以外)", bars[2:5] == bars[10:13])
+    check("サビが戻ってくる", [{p: [t for t in v if t in PITCH_IDS]
+                          for p, v in b.items()} for b in bars[6:9]]
+          == [{p: [t for t in v if t in PITCH_IDS]
+               for p, v in b.items()} for b in bars[14:17]])
+    check("休む楽器はAメロで鳴らない", all(30 not in b for b in bars[2:6]))
+    check("区間の一覧が正しい", [(x["label"], x["start"], x["returned"]) for x in plan]
+          == [("I", 0, False), ("A", 2, False), ("C", 6, False),
+              ("A", 10, True), ("C", 14, True), ("O", 18, False)])
+    with tempfile.TemporaryDirectory() as d:
+        check("MIDIに書き出せる", decode_tokens(ids, os.path.join(d, "f.mid")))
+
+
 def main():
     print("=" * 56)
     print("midi-music-ai セルフテスト")
@@ -669,6 +717,7 @@ def main():
     test_compact_tokens()
     test_dedup()
     test_no_repeated_notes()
+    test_form()
     print("\n" + "=" * 56)
     print(f"結果: {len(PASS)} 成功 / {len(FAIL)} 失敗")
     if FAIL:

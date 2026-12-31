@@ -8,6 +8,10 @@ GMマルチトラックで作曲する.
     python generate_gm.py --instruments pianotrio \
         --curve arch --track-curve drums=flat --track-curve bass=build
 
+Aメロ・サビのある1曲を作る:
+    python generate_gm.py --form pop
+    python generate_gm.py --form "I4 A8 C8 A8 C8 O4"
+
 自分のMIDIの続きを書かせる:
     python generate_gm.py --continue-from mysong.mid --bars 16
 
@@ -21,6 +25,7 @@ import numpy as np
 import torch
 
 from src.checkpoints import load_checkpoint
+from src.form import FORMS, NAMES, SongBuilder, parse_form
 from src.model import GPT, GPTConfig
 from src.render_engine import render as render_audio
 from src.steering import CURVE_SHAPES, make_curve, tension_to_density, tension_to_register
@@ -43,6 +48,44 @@ def parse_key(s):
     return NOTE_NAMES.index(s)
 
 
+def write_free(model, args, key, palette, curve, track_curves, seed_ids, device):
+    """構成を決めずに、カーブだけを与えて書かせる."""
+    st = GMSteerer(key=key, is_minor=args.minor, instruments=palette,
+                   total_bars=args.bars, curve=curve,
+                   track_curves=track_curves,
+                   scale_strength=args.scale, dynamics=args.dynamics,
+                   structure_strength=args.structure,
+                   structure_period=args.structure_period,
+                   ensemble_period=args.ensemble_period,
+                   device=device)
+
+    if seed_ids is not None:
+        prompt = list(seed_ids)
+    else:
+        t0 = float(curve[0])
+        prompt = [BOS, KEY_IDS[key], MODE_IDS[1 if args.minor else 0],
+                  DENS_IDS[tension_to_density(t0)],
+                  REG_IDS[tension_to_register(t0)]]
+    idx = torch.tensor([prompt], dtype=torch.long, device=device)
+
+    state = {"bars": 0}
+
+    def stop(tok, step, _s=state):
+        if tok == BAR_ID:
+            _s["bars"] += 1
+            return _s["bars"] > args.bars
+        return False
+
+    out = model.generate(idx, max_new_tokens=args.bars * 320 + 600,
+                         temperature=args.temperature, top_k=args.top_k,
+                         top_p=args.top_p, eos_id=EOS,
+                         logit_fn=st, callback=stop)
+    ids = out[0].tolist()
+    if seed_ids is not None:
+        ids = ids[len(prompt):]      # 手がかり部分は出力しない
+    return ids
+
+
 def main():
     ap = argparse.ArgumentParser(
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
@@ -60,6 +103,10 @@ def main():
                    help=f"編成. {list(ENSEMBLES)} または '0,33,drums'")
     g.add_argument("--key", default=None, help="調 (C, F# など). 省略でランダム")
     g.add_argument("--minor", action="store_true")
+    g.add_argument("--form", default=None,
+                   help=f"曲の構成. {list(FORMS)} または 'I4 A8 B8 C8'. 同じ文字の"
+                        "区間は同じ内容が戻る. 長さと盛り上がりも構成で決まるので "
+                        "--bars と --curve は使わない")
     g.add_argument("--curve", default="song",
                    help=f"全体の盛り上がり: {list(CURVE_SHAPES)} または 0.2,0.9")
     g.add_argument("--track-curve", action="append", default=[],
@@ -120,6 +167,15 @@ def main():
         palette = parse_instruments(args.instruments)
         print(f"編成: {', '.join(program_name(p) for p in palette)}")
 
+    form = None
+    if args.form:
+        if args.continue_from:
+            raise SystemExit("[!] --form と --continue-from は同時に使えません")
+        try:
+            form = parse_form(args.form)
+        except ValueError as e:
+            raise SystemExit(f"[!] {e}") from e
+
     curve = make_curve(args.curve, args.bars)
     track_curves = {}
     for spec in args.track_curve:
@@ -162,39 +218,20 @@ def main():
 
     for i in range(args.n):
         key = parse_key(args.key) if args.key else int(rng.integers(0, 12))
-        st = GMSteerer(key=key, is_minor=args.minor, instruments=palette,
-                       total_bars=args.bars, curve=curve,
-                       track_curves=track_curves,
-                       scale_strength=args.scale, dynamics=args.dynamics,
-                       structure_strength=args.structure,
-                       structure_period=args.structure_period,
-                       ensemble_period=args.ensemble_period,
-                       device=device)
-
-        if seed_ids is not None:
-            prompt = list(seed_ids)
+        plan = None
+        if form:
+            song = SongBuilder(
+                model, palette, key=key, is_minor=args.minor, device=device,
+                sampling=dict(temperature=args.temperature, top_k=args.top_k,
+                              top_p=args.top_p),
+                steer=dict(scale_strength=args.scale, dynamics=args.dynamics,
+                           structure_strength=args.structure,
+                           structure_period=args.structure_period,
+                           ensemble_period=args.ensemble_period))
+            ids, plan = song.build(form)
         else:
-            t0 = float(curve[0])
-            prompt = [BOS, KEY_IDS[key], MODE_IDS[1 if args.minor else 0],
-                      DENS_IDS[tension_to_density(t0)],
-                      REG_IDS[tension_to_register(t0)]]
-        idx = torch.tensor([prompt], dtype=torch.long, device=device)
-
-        state = {"bars": 0}
-
-        def stop(tok, step, _s=state):
-            if tok == BAR_ID:
-                _s["bars"] += 1
-                return _s["bars"] > args.bars
-            return False
-
-        out = model.generate(idx, max_new_tokens=args.bars * 320 + 600,
-                             temperature=args.temperature, top_k=args.top_k,
-                             top_p=args.top_p, eos_id=EOS,
-                             logit_fn=st, callback=stop)
-        ids = out[0].tolist()
-        if seed_ids is not None:
-            ids = ids[len(prompt):]      # 手がかり部分は出力しない
+            ids = write_free(model, args, key, palette, curve, track_curves,
+                             seed_ids, device)
 
         base = os.path.join(args.out, f"gm_{i+1:02d}")
         mid = decode_tokens(ids, base + ".mid", bpm=args.bpm)
@@ -210,6 +247,11 @@ def main():
                                   keep_wav=args.keep_wav)
             line += f"  -> {os.path.basename(_p)} [{eng}]"
         print(line)
+        for x in plan or []:
+            sec = x["start"] * 240 / args.bpm
+            print(f"     {int(sec // 60)}:{int(sec % 60):02d}  "
+                  f"{NAMES.get(x['label'], x['label'])} {x['bars']}小節"
+                  + ("  (再登場)" if x["returned"] else ""))
         print(f"     使われた楽器: {', '.join(program_name(p) for p in progs)}")
 
     print(f"\n出力先: {args.out}/")
