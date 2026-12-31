@@ -190,8 +190,9 @@ def rent(gpu, tries=36, wait=300):
     raise SystemExit("[!] GPUを借りられませんでした。時間をおいて start してください")
 
 
-def start(gpu):
-    rent(gpu)
+def start(gpu, wait=5):
+    # 合計でおよそ14時間 (5分間隔なら3時間) まで待つ
+    rent(gpu, tries=36 if wait <= 5 else 14 * 60 // wait, wait=wait * 60)
     send(BUNDLE, "bundle.zip")
     if os.path.exists(LAST):
         send(LAST, "last.pt")
@@ -234,6 +235,8 @@ if __name__ == "__main__":
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("cmd", choices=["bundle", "bench", "start", "pull", "stop"])
     ap.add_argument("--gpu", default="T4")
+    ap.add_argument("--wait", type=int, default=5,
+                    help="GPUに空きが無いとき、何分おきに試すか")
     a = ap.parse_args()
     os.chdir(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
     if a.cmd == "bundle":
@@ -241,7 +244,7 @@ if __name__ == "__main__":
     if a.cmd == "bench":
         sys.exit(bench(a.gpu))
     if a.cmd == "start":
-        sys.exit(start(a.gpu))
+        sys.exit(start(a.gpu, a.wait))
     if not alive():
         raise SystemExit("[i] 動いているセッションはありません")
     pull()
