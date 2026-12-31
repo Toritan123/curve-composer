@@ -82,7 +82,11 @@ def main():
     s = ap.add_argument_group("サンプリング")
     # GMは語彙が広く、控えめなサンプリングだと同じ数音を繰り返してしまう。
     # 温度1.1/top_k100で、1パートの音種が学習データ(中央値13)並みになる。
-    s.add_argument("--temperature", type=float, default=1.1)
+    # v4で測って決めた値。1.1ではドラムが小節ごとに変わりすぎた
+    # (隣の小節との一致: 1.1で0.56, 0.9で0.84, 実曲0.74)。v3以前は1.1で調整していた。
+    s.add_argument("--temperature", type=float, default=0.9,
+                   help="ランダムさ. 低いほどリズムが安定し、高いほど変化が増える "
+                        "(v3以前のモデルは1.1で調整)")
     s.add_argument("--top_k", type=int, default=100)
     s.add_argument("--top_p", type=float, default=0.97)
 
