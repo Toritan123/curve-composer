@@ -701,6 +701,46 @@ def test_form():
         check("MIDIに書き出せる", decode_tokens(ids, os.path.join(d, "f.mid")))
 
 
+def test_transpose():
+    print("\n[14] 移調による水増し")
+    from src.augment import LOOKBACK, transpose_windows
+    from src.tokenizer_gm import (BAR_ID, BOS, DENS_IDS, DRUM_PROGRAM, INST_IDS,
+                                  KEY_IDS, MODE_IDS, PITCH_IDS, POS_IDS, REG_IDS)
+    from train import make_batch_sampler
+    rng = np.random.default_rng(0)
+
+    def song(k, hi=80):
+        """k 半音ずらした同じ曲を作る (ドラムはそのまま)."""
+        g, out = np.random.default_rng(1), [BOS]
+        for bar in range(60):
+            if bar % 8 == 0:
+                out += [KEY_IDS[(9 + k) % 12], MODE_IDS[0], DENS_IDS[3], REG_IDS[2]]
+            out.append(BAR_ID)
+            for p in (0, 33, DRUM_PROGRAM):
+                out.append(INST_IDS[p])
+                for q in range(0, 16, 4):
+                    note = int(g.integers(36, hi))
+                    out += [POS_IDS[q],
+                            PITCH_IDS[note + (0 if p == DRUM_PROGRAM else k)]]
+        return np.array(out, dtype=np.int64)
+    base = song(0)
+    L, bad = 200, 0
+    for k in (-3, -1, 0, 2, 3):
+        want = song(k)
+        for i in rng.integers(LOOKBACK, len(base) - L, size=8):
+            got = transpose_windows(base[None, i - LOOKBACK:i + L], np.array([k]))
+            bad += not np.array_equal(got[0], want[i:i + L])
+    check("初めから移調した曲と完全に一致する", bad == 0, f"不一致 {bad}/40")
+    high = song(0, hi=81)
+    high[high == PITCH_IDS[80]] = PITCH_IDS[127]
+    w = high[None, 100:100 + LOOKBACK + L]
+    check("音域をはみ出す窓は元のまま",
+          np.array_equal(transpose_windows(w, np.array([3]))[0], w[0, LOOKBACK:]))
+    a = make_batch_sampler(base.astype(np.int16), 64, 4, "cpu", 3, transpose=3)
+    x, y = a()
+    check("x と y が1つずれている", torch.equal(x[:, 1:], y[:, :-1]))
+
+
 def main():
     print("=" * 56)
     print("midi-music-ai セルフテスト")
@@ -718,6 +758,7 @@ def main():
     test_dedup()
     test_no_repeated_notes()
     test_form()
+    test_transpose()
     print("\n" + "=" * 56)
     print(f"結果: {len(PASS)} 成功 / {len(FAIL)} 失敗")
     if FAIL:

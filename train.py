@@ -5,6 +5,7 @@ GPTを学習する.
     ./.venv/bin/python train.py                    # 既定設定
     ./.venv/bin/python train.py --iters 12000      # 長めに学習
     ./.venv/bin/python train.py --resume           # 続きから
+    python -m torch.distributed.run --nproc_per_node 2 train.py ...   # GPU 2枚
 
 出力 (mode は data/meta.json による):
     checkpoints/model_<mode>.pt   … 検証lossが最良の重み
@@ -15,12 +16,18 @@ import contextlib
 import json
 import math
 import os
+import sys
 import time
 
 import numpy as np
 import torch
 
 from src.model import GPT, GPTConfig
+
+# torchrun で起動したときの番号と台数. ふつうに起動すれば 0番 / 1台
+RANK = int(os.environ.get("RANK", 0))
+LOCAL_RANK = int(os.environ.get("LOCAL_RANK", 0))
+WORLD = int(os.environ.get("WORLD_SIZE", 1))
 
 # 保存先はモードごとに分ける。ピアノ用とGM用は語彙が違うため、
 # 同じ名前に書くと取り違えて意味のない曲が出る。
@@ -29,6 +36,11 @@ def ckpt_paths(mode: str) -> tuple[str, str]:
 
 
 def get_device():
+    if WORLD > 1:                # 複数台は CUDA 用. 無ければCPUで動作確認だけできる
+        if torch.cuda.is_available():
+            torch.cuda.set_device(LOCAL_RANK)
+            return "cuda"
+        return "cpu"
     if torch.backends.mps.is_available():
         return "mps"
     if torch.cuda.is_available():
@@ -37,16 +49,30 @@ def get_device():
 
 
 def make_batch_sampler(data: np.ndarray, block_size: int, batch_size: int,
-                       device: str, seed: int = 0):
-    """学習データからランダムな窓を切り出すサンプラを作る."""
+                       device: str, seed: int = 0, transpose: int = 0):
+    """
+    学習データからランダムな窓を切り出すサンプラを作る.
+
+    transpose=N なら、窓ごとに -N〜+N 半音のどれかへ移調する (GMモード用)。
+    """
     rng = np.random.default_rng(seed)
     n = len(data) - block_size - 1
+    if transpose:
+        from src.augment import LOOKBACK, transpose_windows
 
     def sample():
+        if transpose:
+            ix = rng.integers(LOOKBACK, n, size=batch_size)
+            wide = ix[:, None] + np.arange(-LOOKBACK, block_size + 1)[None, :]
+            shifts = rng.integers(-transpose, transpose + 1, size=batch_size)
+            chunk = transpose_windows(data[wide].astype(np.int64), shifts)
+            return to_xy(chunk)
         ix = rng.integers(0, n, size=batch_size)
         # 窓をまとめて取り出す (行ごとに開始位置が違う)
         offs = ix[:, None] + np.arange(block_size + 1)[None, :]
-        chunk = data[offs].astype(np.int64)
+        return to_xy(data[offs].astype(np.int64))
+
+    def to_xy(chunk):
         # ascontiguousarray は必須。chunk[:, :-1] は非連続なビューであり、
         # そのまま torch.from_numpy(...).to("mps") するとGPU転送で
         # 中身が壊れる (実測で83%のトークンが別の値になった)。
@@ -140,7 +166,16 @@ def main():
     ap.add_argument("--amp", action="store_true",
                     help="CUDAで混合精度を使う (bf16が使えればbf16, なければfp16). "
                          "MPS/CPUでは何もしない")
+    ap.add_argument("--transpose", type=int, default=0, metavar="N",
+                    help="学習中に -N〜+N 半音へランダムに移調する (GMモード用)")
+    ap.add_argument("--data_seed", type=int, default=0,
+                    help="学習で見る場所を変える. 検証の区間は --seed だけで決まる")
     args = ap.parse_args()
+    if WORLD > 1:
+        torch.distributed.init_process_group(
+            "nccl" if torch.cuda.is_available() else "gloo")
+        if RANK:                         # 表示と保存は0番だけが行う
+            sys.stdout = open(os.devnull, "w")
 
     if not os.path.exists("data/train.npy"):
         print("[!] data/train.npy がありません。先に prepare_data.py を実行してください。")
@@ -153,6 +188,8 @@ def main():
     val_data = np.load("data/val.npy", mmap_mode="r")
     meta = json.load(open("data/meta.json"))
     mode = meta.get("mode", "piano")
+    if args.transpose and mode != "gm":
+        raise SystemExit("[!] --transpose は GM モード専用です")
     CKPT_BEST, CKPT_LAST = ckpt_paths(mode + (f"_{args.tag}" if args.tag else ""))
     device = get_device()
 
@@ -216,7 +253,9 @@ def main():
         print(f"[i] {start_it} 反復目から再開 (best val {best:.4f})")
 
     get_train = make_batch_sampler(train_data, args.block_size,
-                                   args.batch_size, device, args.seed)
+                                   args.batch_size, device,
+                                   args.seed + args.data_seed + 1000 * RANK,
+                                   transpose=args.transpose)
 
     # 実デバイス上でバッチが壊れていないか確認してから学習に入る
     _x, _y = get_train()
@@ -251,6 +290,8 @@ def main():
 
     os.makedirs("checkpoints", exist_ok=True)
     model.train()
+    # 勾配を全台で平均する包み. 保存と検証には中身の model をそのまま使う
+    net = torch.nn.parallel.DistributedDataParallel(model) if WORLD > 1 else model
     t0 = time.time()
     print(f"\n{'iter':>6} {'train':>8} {'val':>8} {'lr':>9} {'経過':>8} {'残り':>8}")
     print("-" * 52)
@@ -265,7 +306,7 @@ def main():
         for _ in range(args.accum):
             x, y = get_train()
             with autocast():
-                _, loss = model(x, y)
+                _, loss = net(x, y)
             scaler.scale(loss / args.accum).backward()
             tr_loss += loss.item() / args.accum
         scaler.unscale_(opt)          # 勾配を元の大きさに戻してから切り詰める
@@ -273,7 +314,8 @@ def main():
         scaler.step(opt)
         scaler.update()
 
-        if (it + 1) % args.eval_every == 0 or it == args.iters - 1:
+        if RANK == 0 and ((it + 1) % args.eval_every == 0
+                          or it == args.iters - 1):
             vl = evaluate()
             el = time.time() - t0
             done = it + 1 - start_it
@@ -291,6 +333,9 @@ def main():
                         "cfg": cfg.to_dict(), "iter": it + 1, "best": best,
                         "mode": mode}, CKPT_LAST)
 
+    if WORLD > 1:
+        torch.distributed.barrier()
+        torch.distributed.destroy_process_group()
     print(f"\n[✓] 学習完了  最良 val loss = {best:.4f}  "
           f"(パープレキシティ {math.exp(best):.2f})")
     print(f"    保存: {CKPT_BEST}")
