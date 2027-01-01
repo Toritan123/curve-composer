@@ -192,19 +192,23 @@ python train.py --block_size 1024 --batch_size 4 --accum 4 --iters 15000 --warmu
 python generate_gm.py --instruments band --key F --curve song
 ```
 
-**Trained model (v4.0)**: 32.2M parameters (10 layers, 512 dims) on 81,287
-songs (Lakh MIDI Dataset + POP909, 693M tokens), 40,000 steps, about 4 hours on
-free Colab and Kaggle T4s. Both versions are scored on
-the same 627 held-out songs (12 of v4's training songs share a two-bar passage
-with them):
+**Trained model (v5.0)**: 32.2M parameters (10 layers, 512 dims), the same size as
+v4. It continues from v4 for 72,000 more steps on all of Lakh plus POP909
+(142,561 songs, 1.17B tokens), with random transposition of up to 3 semitones.
+That took about 7.5 hours on two free Kaggle T4s. All versions are scored on the
+same 627 held-out songs; 443 songs resembling them were removed from training:
 
-| | v4.0 | v3.0 |
-|---|---|---|
-| Parameters / training songs | 32.2M / 81,287 | 11.2M / 17,872 |
-| Validation loss | **0.721** ± 0.013 | 0.844 ± 0.015 |
-| Next-token accuracy | **77.6%** | 74.5% |
+| | v5.0 | v4.0 | v3.0 |
+|---|---|---|---|
+| Parameters | 32.2M | 32.2M | 11.2M |
+| Training songs | 142,561 | 81,287 | 17,872 |
+| Validation loss | **0.676** ± 0.012 | 0.721 ± 0.013 | 0.844 ± 0.015 |
+| Next-token accuracy | **78.8%** | 77.6% | 74.5% |
 
-Neither is comparable with v2.0 (0.8800), which used a more verbose token format.
+Transposed copies and independent transcriptions of a held-out song are not
+detected, so the scores may be slightly flattering.
+
+None is comparable with v2.0 (0.8800), which used a more verbose token format.
 
 **Randomness matters more than the loss for rhythm.** With the setting tuned
 for v3 (`--temperature 1.1`), v4 predicted better but its drums wandered. The
@@ -214,17 +218,20 @@ default is now 0.9:
 |---|---|---|---|
 | v3, temperature 1.1 | 11 | 0.83 | 1% |
 | v4, temperature 1.1 | 12 | 0.56 | 14% |
-| **v4, temperature 0.9 (default)** | 6 | 0.84 | 30% |
+| v4, temperature 0.9 | 12 | 0.85 | 29% |
+| **v5, temperature 0.9 (default)** | 12 | 0.83 | 22% |
 | Real songs, not trained on | 124 | 0.74 | 43% |
 
 The first column is the overlap of drum hits between neighbouring bars. These
-are small samples and songs vary a lot. For v3 and older, pass
+are small samples and songs vary a lot: v5's rhythm is not measurably better or
+worse than v4's. For v3 and older, pass
 `--temperature 1.1`.
 
-The commands above train a v3-sized model on a Mac. For v4,
+The commands above train a v3-sized model on a Mac. For v4 and v5,
 `colab/lmd_job.py` tokenizes Lakh in 41 parts, `prepare_data.py --tokens` merges
-them, and `colab/colab_job.py` or `colab/kaggle_job.py` trains on a free GPU.
-v4 was trained on the first 20 parts, about half of Lakh, not all of it.
+them, and a script in `colab/` trains on a free GPU: `colab_job.py` or
+`kaggle_job.py` for v4, `kaggle_v5.py` for v5. v4 was trained on the first 20
+parts, about half of Lakh; v5 on all 41.
 
 > **Correction (v3.0):** earlier versions of this page gave 0.8413 and 74.8%, measured
 > on all 893 validation songs. Lakh contains many near-copies of the same song,
@@ -255,6 +262,29 @@ python generate_gm.py --instruments band --curve arch \
 Drums hold steady, bass builds toward the end, everything else follows the
 arch. Each part gets its own curve at decode time — no retraining, and no
 single global condition.
+
+### Compose a whole song
+
+```bash
+python generate_gm.py --instruments band --form pop               # about 2:24 at 120 BPM
+python generate_gm.py --instruments band --form "I4 A8 C8 A8 C8 O4"
+```
+
+Letters are sections (I intro, A verse, B pre-chorus, C chorus, D bridge, O outro)
+and numbers are bars. Presets: `pop short aaba`. The model only sees about 10 bars
+at a time, so it cannot remember a chorus from 30 bars ago. The form is kept
+outside the model: a section that returns is recalled, and only its last bar is
+rewritten to lead into what follows.
+
+The model often wrote a chorus thinner than the verse. So the first chorus is
+compared with the verse and the section before it, and rewritten up to 4 times
+until it has more notes than both. The target range comes from 195 real songs.
+For 16 pairs of songs with identical verses and pre-choruses:
+
+| Songs (of 16) whose chorus has fewer notes than | Without rewriting | With |
+|---|---|---|
+| the verse | 4 | **2** |
+| the pre-chorus | 5 | **2** |
 
 ### Continue your own MIDI
 
@@ -308,7 +338,7 @@ Long-range shape still comes from the curve and the self-similarity bias.
 | `train.py` | Train the model (`--resume` supported) |
 | `generate.py` | Compose → `.mid` + `.wav` |
 | `render.py` | Any MIDI → WAV |
-| `generate_gm.py` | GM multi-track: ensemble lock, per-track curves, continuation |
+| `generate_gm.py` | GM multi-track: ensemble lock, per-track curves, song form, continuation |
 | `evaluate.py` | Measure the steering effects |
 | `eval_loss.py` | Loss and accuracy of any checkpoint on any token file |
 | `tests/test_pipeline.py` | Self-test, no pytest needed |
@@ -332,8 +362,9 @@ Useful `generate.py` flags:
 
 ## Honest limitations
 
-- **It writes phrases, not songs.** 32 bars of coherent material is realistic;
-  it has no notion of verse/chorus form beyond what the curve imposes.
+- **It has no sense of form by itself.** Without `--form` you get about 32 bars of
+  coherent material. With `--form`, sections return because they are recalled, not
+  because the model planned them, and a melody does not develop across sections.
 - **Two models, two shapes.** The piano model flattens everything into one
   stream; GM mode keeps the parts but only sees about 10 bars at a time.
 - **The piano model is trained on 909 songs.** That is small. Expect pop-adjacent idioms and
@@ -506,16 +537,21 @@ python train.py --block_size 1024 --batch_size 4 --accum 4 --iters 15000 --warmu
 python generate_gm.py --instruments band --key F --curve song
 ```
 
-**学習済みモデル (v4.0)**: 32.2Mパラメータ(10層・512次元)、Lakh + POP909 の
-81,287曲(6億9,327万トークン)、40,000ステップ。無料の Colab と Kaggle の T4 で
-合わせて約4時間でした。どちらも、学習に使っていない同じ627曲で採点して
-います(v4 の学習曲のうち12曲だけ、2小節ほどの共通部分がありました)。
+**学習済みモデル (v5.0)**: 32.2Mパラメータ(10層・512次元)で、大きさは v4 と同じです。
+v4 の続きから、Lakh のすべてと POP909(142,561曲、11億7,053万トークン)で
+72,000ステップ学習しました。学習中は曲を上下3半音までランダムに移調しています。
+無料の Kaggle の T4 2つで約7.5時間でした。どの版も、学習に使っていない同じ627曲で
+採点しています(この627曲に似た443曲は、学習から外しました)。
 
-| | v4.0 | v3.0 |
-|---|---|---|
-| パラメータ数 / 学習曲数 | 32.2M / 81,287曲 | 11.2M / 17,872曲 |
-| 検証loss | **0.721** ± 0.013 | 0.844 ± 0.015 |
-| 次トークン的中率 | **77.6%** | 74.5% |
+| | v5.0 | v4.0 | v3.0 |
+|---|---|---|---|
+| パラメータ数 | 32.2M | 32.2M | 11.2M |
+| 学習曲数 | 142,561曲 | 81,287曲 | 17,872曲 |
+| 検証loss | **0.676** ± 0.012 | 0.721 ± 0.013 | 0.844 ± 0.015 |
+| 次トークン的中率 | **78.8%** | 77.6% | 74.5% |
+
+採点用の曲を移調した版や、別の人が打ち直した版は見つけられないので、
+数字が少し良く出ている可能性はあります。
 
 v2.0 (0.8800) とはトークンの形式が違うので、この数字とは比べられません。
 
@@ -527,16 +563,19 @@ v2.0 (0.8800) とはトークンの形式が違うので、この数字とは比
 |---|---|---|---|
 | v3(1.1) | 11 | 0.83 | 1% |
 | v4(1.1) | 12 | 0.56 | 14% |
-| **v4(0.9、標準)** | 6 | 0.84 | 30% |
+| v4(0.9) | 12 | 0.85 | 29% |
+| **v5(0.9、標準)** | 12 | 0.83 | 22% |
 | 実際の曲(学習に未使用) | 124 | 0.74 | 43% |
 
-曲数が少なく、曲ごとの差も大きいので目安です。v3 以前のモデルには
+曲数が少なく、曲ごとの差も大きいので目安です。v5 のリズムは、v4 と比べて
+良くなったとも悪くなったとも言えません。v3 以前のモデルには
 `--temperature 1.1` を付けてください。
 
-上のコマンドは、Mac で v3 と同じ大きさのモデルを学習するものです。v4 では
+上のコマンドは、Mac で v3 と同じ大きさのモデルを学習するものです。v4 と v5 では
 `colab/lmd_job.py` で Lakh を41個に分けてトークンにし、`prepare_data.py --tokens`
-でまとめ、`colab/colab_job.py` か `colab/kaggle_job.py` で無料のGPUを使って
-学習しました。v4 の学習に使ったのは最初の20個で、Lakh 全体ではなく約半分です。
+でまとめ、`colab/` のスクリプトで無料のGPUを使って学習しました(v4 は
+`colab_job.py` と `kaggle_job.py`、v5 は `kaggle_v5.py`)。v4 に使ったのは最初の20個で
+Lakh の約半分、v5 は41個すべてです。
 
 > **訂正 (v3.0):** 以前は、検証用の893曲すべてで測った 0.8413 と 74.8% を載せて
 > いました。Lakh にはほぼ同じ曲が多く、検証曲の29%は一部が学習データにも
@@ -579,6 +618,28 @@ python generate_gm.py --instruments band --curve arch \
 ドラムは一定、ベースは終盤で盛り上がり、残りは山なり。
 **楽器ごとに別のカーブを生成時に効かせられます**。再学習は不要で、
 曲全体に1つの条件を与えるだけの方式とはここが違います。
+
+### 1曲まるごと作る
+
+```bash
+python generate_gm.py --instruments band --form pop               # 120BPMで約2分24秒
+python generate_gm.py --instruments band --form "I4 A8 C8 A8 C8 O4"
+```
+
+文字が区間の種類(I イントロ、A Aメロ、B Bメロ、C サビ、D Cメロ、O アウトロ)、
+数字が小節数です。`pop short aaba` は名前だけで使えます。モデルが一度に見えるのは
+約10小節なので、30小節前のサビは思い出せません。そこで構成はモデルの外で持ち、
+二度目からは前の内容を呼び戻して、次へつなぐ最後の1小節だけを書き直します。
+
+モデルに任せると、サビが Aメロより薄くなることがよくありました。そこで最初のサビを
+Aメロと直前の区間と比べ、どちらよりも音が多くなるまで最大4回書きます。
+目標の範囲は、実際の曲195曲から決めました。AメロとBメロが同じ曲どうしを
+16組で比べた結果です。
+
+| サビの音数が少ない曲(16曲中) | 書き直しなし | あり |
+|---|---|---|
+| Aメロより少ない | 4 | **2** |
+| Bメロより少ない | 5 | **2** |
 
 ### 自分の曲の続きを書かせる
 
@@ -705,8 +766,9 @@ python structure.py "新=output/final/gm_v3/*.mid" "旧=output/final/gm/*.mid"
 
 ## 正直な限界
 
-- **作れるのは「曲」ではなく「フレーズ」に近い**。AメロとBメロを
-  書き分けるところまでは行きません。
+- **モデル自身は曲の構成を知りません**。`--form` なしで作れるのは、まとまりのある
+  32小節ほどです。`--form` を付けると区間が戻ってきますが、モデルが計画したのではなく
+  呼び戻しているだけで、区間をまたいでメロディーが発展することはありません。
 - **モデルは2種類**。ピアノ版は全パートを1本に潰し、GM版は編成を保ちますが
   一度に見えるのは約10小節です。
 - **ピアノ版の学習は909曲のみ**。決して多くはなく、ポップス寄りの手癖が出ます。
