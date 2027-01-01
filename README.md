@@ -222,8 +222,9 @@ are small samples and songs vary a lot. For v3 and older, pass
 `--temperature 1.1`.
 
 The commands above train a v3-sized model on a Mac. For v4,
-`colab/lmd_job.py` tokenizes the full Lakh dataset, `prepare_data.py --tokens`
-merges it, and `colab/colab_job.py` or `colab/kaggle_job.py` trains on a free GPU.
+`colab/lmd_job.py` tokenizes Lakh in 41 parts, `prepare_data.py --tokens` merges
+them, and `colab/colab_job.py` or `colab/kaggle_job.py` trains on a free GPU.
+v4 was trained on the first 20 parts, about half of Lakh, not all of it.
 
 > **Correction (v3.0):** earlier versions of this page gave 0.8413 and 74.8%, measured
 > on all 893 validation songs. Lakh contains many near-copies of the same song,
@@ -533,9 +534,9 @@ v2.0 (0.8800) とはトークンの形式が違うので、この数字とは比
 `--temperature 1.1` を付けてください。
 
 上のコマンドは、Mac で v3 と同じ大きさのモデルを学習するものです。v4 では
-`colab/lmd_job.py` で Lakh の全曲をトークンにし、`prepare_data.py --tokens` で
-まとめ、`colab/colab_job.py` か `colab/kaggle_job.py` で無料のGPUを使って
-学習しました。
+`colab/lmd_job.py` で Lakh を41個に分けてトークンにし、`prepare_data.py --tokens`
+でまとめ、`colab/colab_job.py` か `colab/kaggle_job.py` で無料のGPUを使って
+学習しました。v4 の学習に使ったのは最初の20個で、Lakh 全体ではなく約半分です。
 
 > **訂正 (v3.0):** 以前は、検証用の893曲すべてで測った 0.8413 と 74.8% を載せて
 > いました。Lakh にはほぼ同じ曲が多く、検証曲の29%は一部が学習データにも
