@@ -656,11 +656,12 @@ def test_no_repeated_notes():
 def test_form():
     print("\n[13] 曲の構成 (Aメロ・サビ)")
     import torch
-    from src.form import SongBuilder, closing_bar, parse_form, section_palette
+    from src.form import (SongBuilder, add_crash, closing_bar, lift_gap,
+                          note_rate, parse_form, section_palette)
     from src.infill import parse_song
     from src.model import GPT, GPTConfig
-    from src.tokenizer_gm import (DRUM_PROGRAM, PITCH_IDS, POS_IDS, VOCAB_SIZE,
-                                  decode_tokens)
+    from src.tokenizer_gm import (DRUM_PROGRAM, DUR_IDS, PITCH_IDS, POS_IDS,
+                                  VEL_IDS, VOCAB_SIZE, decode_tokens)
     check("構成表が読める", parse_form("I4 A8,C") == [("I", 4), ("A", 8), ("C", 8)])
     bad = 0
     for spec in ("", "A0", "8A", "A99", "サビ"):
@@ -679,6 +680,36 @@ def test_form():
            for p, b in end.items()}
     check("最後は主和音で終わる", pcs[0] <= {0, 4, 7} and pcs[33] == {0}
           and 5 not in pcs)
+
+    def bar(k, pitch=60):
+        return {"ctrl": [], "tracks": {0: [POS_IDS[0]] + [PITCH_IDS[pitch + i]
+                                                          for i in range(k)]}}
+    verse = [bar(10)] * 4
+    gaps = [lift_gap([bar(k)] * 4, verse)[0] for k in (5, 10, 14, 30)]
+    check("薄いサビと厚すぎるサビを見分ける",
+          gaps[0] > gaps[1] > 0 == gaps[2] < gaps[3], f"{np.round(gaps, 2)}")
+    check("Bメロより薄いサビも見分ける",
+          lift_gap([bar(14)] * 4, verse, [bar(20)] * 4)[1] == -1
+          and lift_gap([bar(22)] * 4, verse, [bar(20)] * 4) == (0.0, 0))
+    check("低く沈んだサビを見分ける", lift_gap([bar(14, 40)] * 4, verse)[0] > 0)
+    drum = {"ctrl": [], "tracks": {DRUM_PROGRAM: [
+        POS_IDS[0], PITCH_IDS[36], DUR_IDS[0], VEL_IDS[6], POS_IDS[4], PITCH_IDS[38]]}}
+    hit = add_crash(drum)["tracks"][DRUM_PROGRAM]
+    check("サビの頭にクラッシュが入る (二重には入らない)",
+          hit == [POS_IDS[0], PITCH_IDS[36], DUR_IDS[0], VEL_IDS[6], PITCH_IDS[49],
+                  POS_IDS[4], PITCH_IDS[38]]
+          and add_crash({"ctrl": [], "tracks": {DRUM_PROGRAM: hit}})["tracks"]
+          == {DRUM_PROGRAM: hit} and len(drum["tracks"][DRUM_PROGRAM]) == 6)
+
+    class Fake(SongBuilder):
+        pushes = []
+        def write(self, n, energy, palette, fresh, before, density=3, push=1.0):
+            self.pushes.append(push)
+            return [bar(int(6 * push))] * n
+    f = Fake(None, [0])
+    got = f.write_chorus(4, 1.0, [0], [], verse)
+    check("薄いサビは効きを強めて書き直す", f.pushes == [1.0, 1.5, 2.0, 2.5]
+          and note_rate(got) == 15, f"{f.pushes} → {note_rate(got):.0f}音")
 
     torch.manual_seed(0)
     m = GPT(GPTConfig(vocab_size=VOCAB_SIZE, block_size=256, n_layer=1,
